@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadHosts, saveHosts, defaultConfigPath } from "./src/core/config.js";
+import { formatBytes, formatProgress } from "./src/core/format.js";
 import { doctorLines } from "./src/core/doctor.js";
 import { closeControlMasters } from "./src/transports/openssh.js";
 import { parseSshConfig } from "./src/scan/ssh-config.js";
@@ -255,10 +256,10 @@ export default function sshExtension(pi: ExtensionAPI) {
             // 只按时间节流（约 10 次/秒），完成时必报最后一次。
             if (now - lastAt < 100 && sent < total) return;
             lastAt = now;
-            onUpdate?.({ content: [{ type: "text", text: `已传 ${total > 0 ? `${sent}/${total}` : sent}` }], details: { sent, total } });
+            onUpdate?.({ content: [{ type: "text", text: formatProgress(sent, total) }], details: { sent, total } });
           },
         });
-        return text(`已上传 ${result.bytes} 字节，sha256 ${result.sha256}${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}`, result);
+        return text(`已上传 ${formatBytes(result.bytes)}，sha256 ${result.sha256}${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}`, result);
       } catch (error) {
         return failure(error);
       }
@@ -285,10 +286,10 @@ export default function sshExtension(pi: ExtensionAPI) {
             // 节流只按时间（理由同 ssh_put）：完成时必报最后一次。
             if (now - lastAt < 100 && done < total) return;
             lastAt = now;
-            onUpdate?.({ content: [{ type: "text", text: `已传 ${total > 0 ? `${done}/${total}` : done}` }], details: { done, total } });
+            onUpdate?.({ content: [{ type: "text", text: formatProgress(done, total, "已下载") }], details: { done, total } });
           },
         });
-        return text(`已下载 ${result.bytes} 字节，sha256 ${result.sha256}`, result);
+        return text(`已下载 ${formatBytes(result.bytes)}，sha256 ${result.sha256}`, result);
       } catch (error) {
         return failure(error);
       }

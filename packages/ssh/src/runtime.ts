@@ -6,6 +6,7 @@ import { appendAudit, defaultAuditPath } from "./core/audit.js";
 import { backupLocation, checkReleaseId, discardPartialCommand, healthLoopCommand, planRelease, rejectArchiveMembers, releaseIdNow, staleBackups } from "./core/deploy.js";
 import { waitCommand, type WaitFor } from "./core/wait.js";
 import { loadHosts } from "./core/config.js";
+import { formatBytes, formatProgress } from "./core/format.js";
 import { shellQuote, withinRoot } from "./core/guard.js";
 import { getSecret, platformKeychain } from "./core/secrets.js";
 import { appendKnownHost, checkHostKey, hostKeyFingerprint } from "./core/known-hosts.js";
@@ -681,7 +682,7 @@ function concrete(profile: HostProfile): HostProfile {
       }
       step("创建目录");
       await remote.runner.checked(`mkdir -p ${shellQuote(plan.sharedDir)} ${shellQuote(plan.releaseDir)}`);
-      step(`上传 ${bytes} 字节`);
+      step(`上传 ${formatBytes(bytes)}`);
       /**
        * 上传后到切软链之间任何一步失败（成员越界、解包失败、tar 读不出成员），
        * 都必须把刚建的 release 目录与 .part 清掉：否则远端留下一个半成品目录，
@@ -699,13 +700,13 @@ function concrete(profile: HostProfile): HostProfile {
       };
       try {
         if (kind === "tar") {
-          // 上传进度每 5% 一步，避免大制品长时间静默
+          // 上传进度每 5% 一步，避免大制品长时间静默；文案与 ssh_put 统一（含体积与百分比）
           let lastPct = -1;
           await remote.put(input.localPath, plan.partPath, (sent, total) => {
             const pct = total > 0 ? Math.floor((sent / total) * 20) : 0;
             if (pct !== lastPct) {
               lastPct = pct;
-              step(`上传 ${Math.min(100, pct * 5)}%`);
+              step(`上传 ${formatProgress(sent, total).replace(/^已传 /, "")}`);
             }
           });
           const listed = await remote.runner.checked(`tar -tzf ${shellQuote(plan.partPath)}`);
