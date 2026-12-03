@@ -253,7 +253,7 @@ openssh 传输跑在 `BatchMode=yes` 下，无法交互式输入。这类主机�
 
 ```bash
 pnpm install
-pnpm --filter @nsyan/ssh test        # tsx --test + node:test，209 项
+pnpm --filter @nsyan/ssh test        # tsx --test + node:test，255 项
 pnpm --filter @nsyan/ssh typecheck   # tsc，0 error
 ```
 

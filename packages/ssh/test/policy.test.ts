@@ -99,7 +99,7 @@ describe("classify 命中表", () => {
   }
 
   for (const command of ["ls -la", "df -h", "systemctl status nginx", "docker ps", "cat /etc/hosts", "ls 2>/dev/null", "ls 2>&1", "rm --help", "tar -tzf x.tar.gz", "tar tf x.tar.gz", "crontab -l", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/", "wget -qO- http://x",
-    // 回归：文件名/参数位不能被当成命令（v0.1.6 曾把这些误判成破坏性/写）
+    // 回归：文件名/参数位不能被当成命令（动词型规则刚改为命令位匹配时曾误判）
     "ls /srv/unlink", "cat unlink.conf", "grep -c shred /etc/app.conf", "ls /var/log/pkill.log",
     "grep -r \"docker exec\" /var/log/syslog", "cat rsync.conf", "find / -name '*.tar' -newer a", "grep -r unlink x",
     // wget/curl 健康检查只读用法不能判写

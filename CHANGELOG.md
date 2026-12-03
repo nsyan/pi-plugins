@@ -2,6 +2,26 @@
 
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [ssh 0.1.7] - 2026-12-03
+
+### Fixed（packages/ssh）—— 命令分级误判与进度节流
+
+- **文件名/参数位被当成命令，误判为破坏性**：`pkill`/`killall`/`shred`/`unlink`/`rsync`/`docker exec`/`git push` 这批规则是用全文子串匹配写的，于是 `ls /srv/unlink`、`cat unlink.conf`、`grep -c shred /etc/app.conf`、`grep -r "docker exec" /var/log/syslog`、`find / -name '*.tar'` 全部被判成破坏性/写——只读模式下正常排查直接被拒。现新增**命令位解析**（`segmentInvocations`）：按 `;` `&&` `||` `|` 切段，剥掉 `VAR=x` 赋值与 `sudo`/`nohup`/`env`/`nice`/`time`/`command`/`exec` 前缀，取 basename 作动词，动词型规则一律按 `verb + args` 匹配
+- **限定命令位后不能漏判混淆绕过**：`bash -c "pkill -f java"`、`nohup sh -c 'rsync -a --delete /a/ /b/'`、`echo $(rm -rf /var)` 这类把命令藏在引号或 `$()` 里的写法，仍按嵌入命令继续扫（`embeddedCommands`），回归用例已固定
+- **边界判定修正**：`rsync --dry-run` 不落盘、`wget --spider` 只探测、`wget -O /dev/null`、`curl -o/tmp/f` 贴写形式（旧正则的 `(?:\s|$)` 边界会漏判）、`curl -sfo /dev/null` 健康检查用法——前者不再判破坏性，后者不再误判为写
+- **`ssh_put`/`ssh_get` 进度节流失效**：节流条件是「时间 < 100ms **且** 增量 < 8KB」，而 SFTP 块 32~64KB 远超增量阈值，增量条件恒真 → 每块都上报一次（实测刷屏）。现只按时间节流（约 10 次/秒），完成时必报最后一次；`total` 未知时不再渲染 `已传 5/0`
+- **`ssh_get` 补下载进度**：此前下载全程无输出，大文件「看起来卡死」。现走 ssh2 `fastGet` 的 `step` 回调；`ssh_deploy` 上传按每 5% 报一步
+
+### Fixed（packages/ssh）—— 断线退出码
+
+- **通道无 exit-status 关闭时渲染出「退出码 undefined」**：ssh2 的 `_exit.code` 初始是 `undefined` 而非 `null`，没收到 exit-status 就关通道时 `close` 事件不带参数，而上层靠 `exitCode === null` 判超时——判定全部漏掉，模型看到的是 `退出码 undefined`。现传输层归一化为 `null`，审计侧再补 `?? null` 防 `JSON.stringify` 静默丢字段
+- **新增 `connLost` 断线感知**：连接断开时 client 的 `close` 先于 channel 的 `close`（ssh2 的 socket close 处理里 `emit('close')` 在 `chanMgr.cleanup` 之前），用这个顺序区分「连接中断（结果未知，远端命令可能仍在运行）」与「超时或中止」。openssh 传输侧 `connLost` 恒为 `false`——`ssh` 进程断线固定以 255 退出（例外：被 SIGKILL 时 `code` 为 null，会渲染成超时，低概率接受，已在注释写明）
+- **`ssh_exec` 的 `timeoutSec` 说明补默认值**：默认 120s、上限 3600s，超时会杀掉远端命令的进程组
+
+### Changed（packages/ssh）
+
+- **测试**：`policy.test.ts` 新增误判回归（9 条文件名/参数位用例）与只读用法（4 条 `--spider`/`/dev/null`/`-o/tmp/f`）、嵌入命令命中（3 条）；`ssh2.test.ts` 新增断线归一化用例；测试 214 → 255
+
 ## [db 1.3.8] - 2026-11-19
 
 ### Fixed（packages/db）—— 真机测试抓到的 P0

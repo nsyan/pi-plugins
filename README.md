@@ -63,7 +63,7 @@ pnpm test                                 # 运行全部包的测试
 
 # 单包
 pnpm --filter @nsyan/db  test             # 238 项
-pnpm --filter @nsyan/ssh test             # 209 项
+pnpm --filter @nsyan/ssh test             # 255 项
 pnpm --filter @nsyan/db  typecheck
 pnpm --filter @nsyan/ssh typecheck
 ```
@@ -77,7 +77,7 @@ pnpm --filter @nsyan/ssh typecheck
 
 ## 📜 更新记录
 
-见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.6**（2026-11-19，修复随包的两个 skill 自 0.1.0 起就没被加载——缺 frontmatter 中的 description 被 pi 的 loader 静默丢弃；remote-ops 并入常驻提示后删除，deploy 瘦身为 5 条并补上真实 loader 的回归测试）。
+见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
 
 ## 📄 许可
 
