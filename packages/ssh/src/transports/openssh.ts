@@ -278,8 +278,10 @@ export function execOpenSsh(profile: HostProfile, request: OpenSshRequest): Prom
       err.end();
       const text = out.text();
       if (text.length > pushed) request.onData?.(text.slice(pushed));
-      // openssh 断线表现为 ssh 进程以 255 退出（code 是数字，不是 undefined），
-      // 不存在「没拿到退出状态」的路径，connLost 恒为 false。
+      // openssh 的断线表现为 ssh 进程以 255 退出（code 是数字，不是 undefined），
+      // 正常没有「通道关了却拿不到退出状态」的路径，connLost 恒为 false。
+      // 例外：ssh 进程被 SIGKILL（如 OOM）时 code 为 null，上层会渲染成
+      // 「超时或中止」——低概率，接受。
       resolve({ stdout: text, stderr: stripSshNoise(err.text()), exitCode: code, durationMs: Date.now() - started, connLost: false });
     });
   });

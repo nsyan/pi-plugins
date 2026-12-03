@@ -260,6 +260,7 @@ export function createRuntime(options: RuntimeOptions = {}) {
     }
     if (host.transport === "openssh") {
       const ready = await resolveProfile(host);
+      // scp 不提供进度回调，_onProgress 形参占位忽略
       return {
         runner: opensshRunner(ready, signal),
         put: (localPath: string, remotePath: string, _onProgress?: (sent: number, total: number) => void) => scpPutVerified(ready, localPath, remotePath, signal),
@@ -431,7 +432,7 @@ function concrete(profile: HostProfile): HostProfile {
           command: input.command,
           reason: input.reason,
           confirmed: decision === "confirm",
-          // 通道异常关闭时 exitCode 已归一为 null；？? null 是双保险，
+          // 通道异常关闭时 exitCode 已归一为 null；?? null 是双保险，
           // 避免 undefined 被 JSON.stringify 静默丢字段。
           exitCode: result.exitCode ?? null,
           durationMs: result.durationMs,

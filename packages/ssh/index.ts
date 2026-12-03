@@ -246,16 +246,16 @@ export default function sshExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, onUpdate, ctx) {
       try {
         let lastAt = 0;
-        let lastBytes = 0;
         const result = await runtime.put({
           ...params,
           ui: confirmUiOf(ctx),
           onProgress: (sent, total) => {
             const now = Date.now();
-            if (now - lastAt < 100 && sent - lastBytes < 8192 && sent < total) return;
+            // SFTP 块 32~64KB 远超增量阈值，增量条件恒真会让节流失效（实测每块都上报），
+            // 只按时间节流（约 10 次/秒），完成时必报最后一次。
+            if (now - lastAt < 100 && sent < total) return;
             lastAt = now;
-            lastBytes = sent;
-            onUpdate?.({ content: [{ type: "text", text: `已传 ${sent}/${total}` }], details: { sent, total } });
+            onUpdate?.({ content: [{ type: "text", text: `已传 ${total > 0 ? `${sent}/${total}` : sent}` }], details: { sent, total } });
           },
         });
         return text(`已上传 ${result.bytes} 字节，sha256 ${result.sha256}${result.backupPath ? `，原文件备份在 ${result.backupPath}` : ""}`, result);
@@ -278,15 +278,14 @@ export default function sshExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, onUpdate) {
       try {
         let lastAt = 0;
-        let lastBytes = 0;
         const result = await runtime.get({
           ...params,
           onProgress: (done, total) => {
             const now = Date.now();
-            if (now - lastAt < 100 && done - lastBytes < 8192 && done < total) return;
+            // 节流只按时间（理由同 ssh_put）：完成时必报最后一次。
+            if (now - lastAt < 100 && done < total) return;
             lastAt = now;
-            lastBytes = done;
-            onUpdate?.({ content: [{ type: "text", text: `已传 ${done}/${total}` }], details: { done, total } });
+            onUpdate?.({ content: [{ type: "text", text: `已传 ${total > 0 ? `${done}/${total}` : done}` }], details: { done, total } });
           },
         });
         return text(`已下载 ${result.bytes} 字节，sha256 ${result.sha256}`, result);

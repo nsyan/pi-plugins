@@ -105,24 +105,27 @@ const DESTRUCTIVE: Rule[] = [
   {
     danger: "destructive",
     summary: "按名称杀进程",
-    test: (c) => /\b(?:pkill|killall)\b/.test(c),
+    test: (c) => matchesInvocation(c, ({ verb }) => /^(?:pkill|killall)$/.test(verb)),
   },
   {
     danger: "destructive",
     summary: "删除定时任务",
-    test: (c) => /\bcrontab\b/.test(c) && /\s-r\b/.test(c),
+    test: (c) => matchesInvocation(c, ({ verb, args }) => verb === "crontab" && /(?:^|\s)-r(?:\s|$)/.test(args)),
   },
-  { danger: "destructive", summary: "覆写并删除文件", test: (c) => /\bshred\b/.test(c) },
-  { danger: "destructive", summary: "删除单个文件", test: (c) => /\bunlink\b/.test(c) },
+  { danger: "destructive", summary: "覆写并删除文件", test: (c) => matchesInvocation(c, ({ verb }) => verb === "shred") },
+  { danger: "destructive", summary: "删除单个文件", test: (c) => matchesInvocation(c, ({ verb }) => verb === "unlink") },
   {
     danger: "destructive",
     summary: "rsync 同步并删除多余文件",
-    test: (c) => /\brsync\b/.test(c) && /--delete\b/.test(c),
+    // --dry-run 不落盘，不判破坏性，由 write 规则兜底
+    test: (c) => matchesInvocation(c, ({ verb, args }) => verb === "rsync" && /--delete\b/.test(args) && !/--dry-run\b/.test(args)),
   },
   {
     danger: "destructive",
     summary: "强制推送覆盖远端分支",
-    test: (c) => /\bgit\s+push\b/.test(c) && /(?:--force\b|--mirror\b|--delete\b|(?:^|\s)-f(?:\s|$))/.test(c),
+    test: (c) =>
+      matchesInvocation(c, ({ verb, args }) =>
+        verb === "git" && /^push\b/.test(args) && /(?:^|\s)--(?:force|mirror|delete)\b|(?:^|\s)-f(?:\s|$)/.test(args)),
   },
 ];
 
@@ -169,43 +172,97 @@ const WRITE: Rule[] = [
   },
   { danger: "write", summary: "把输出写入文件", test: (c) => fileRedirectTarget(c) !== null },
   { danger: "write", summary: "执行动态拼接的命令，无法静态确认", test: (c) => /\beval\b/.test(c) },
-  // 下载/同步类曾经漏判为 read（实测 tar czf、curl -o 在 readonly 下成功落盘）
-  { danger: "write", summary: "rsync 同步文件", test: (c) => /\brsync\b/.test(c) },
-  { danger: "write", summary: "推送提交到远端仓库", test: (c) => /\bgit\s+push\b/.test(c) },
+  // 下载/同步类：同为动词型命令位规则（教训同上：子串匹配会把 rsync.conf、
+  // *.tar 这类文件名误判成命令）。
+  { danger: "write", summary: "rsync 同步文件", test: (c) => matchesInvocation(c, ({ verb }) => verb === "rsync") },
+  { danger: "write", summary: "推送提交到远端仓库", test: (c) => matchesInvocation(c, ({ verb, args }) => verb === "git" && /^push\b/.test(args)) },
   {
     danger: "write",
     summary: "打包或解包归档",
-    // 列表/比对（-t、-d、--list、--diff）仍是读；老式写法 `tar czf x.tar.gz dir` 不带横杠，
-    // 也要能命中（ tar 后第一个 token 就含 c/x/u/r/A）。
+    // 列表/比对（-t、-d、--list、--diff）仍是读；老式写法 `tar czf x.tar.gz dir` 不带
+    // 横杠也要能命中——verb 已剥掉，czf 就是 args 首个 token，所以要匹配 args 而非全文。
     test: (c) =>
-      /\btar\b/.test(c) &&
-      (/(?:^|\s)-[A-Za-z]*[cxurA]/.test(c) ||
-        /\btar\s+[A-Za-z]*[cxurA]/.test(c) ||
-        /--(?:create|extract|append|update|concatenate|catenate)\b/.test(c)),
+      matchesInvocation(c, ({ verb, args }) =>
+        verb === "tar" &&
+        (/(?:^|\s)-[A-Za-z]*[cxurA]/.test(args) ||
+          /^[A-Za-z]*[cxurA]/.test(args) ||
+          /--(?:create|extract|append|update|concatenate|catenate)\b/.test(args))),
   },
   {
     danger: "write",
     summary: "curl 下载或上传到文件",
-    // -o/-O/-T/--output 落盘才是写；健康检查惯用的 `-o /dev/null` 保持只读。
+    // -o/-O/-T/--output 落盘才是写；`-o/tmp/f` 贴写形式曾因 (?:\s|$) 边界漏判（实测），
+    // 健康检查惯用的 `-o /dev/null`、`-sfo /dev/null` 保持只读。
     test: (c) =>
-      /\bcurl\b/.test(c) &&
-      /(?:^|\s)-[A-Za-z]*[oOT](?:\s|$)|--output(?:-file)?\b/.test(c) &&
-      !/(?:^|\s)-(?:o|T)\s*\/dev\/null(?:\s|$)/.test(c) &&
-      !/--output(?:-file)?\s+\/dev\/null(?:\s|$)/.test(c),
+      matchesInvocation(c, ({ verb, args }) =>
+        verb === "curl" &&
+        /(?:^|\s)-[A-Za-z]*[oOT]|--output(?:-file)?\b/.test(args) &&
+        !/(?:^|\s)-[A-Za-z]*[oT]\s*\/dev\/null(?:\s|$)/.test(args) &&
+        !/--output(?:-file)?\s*=?\s*\/dev\/null(?:\s|$)/.test(args)),
   },
   {
     danger: "write",
     summary: "wget 下载文件",
-    // -O- 输出到 stdout（管道场景）仍是读。
-    test: (c) => /\bwget\b/.test(c) && !/(?:^|\s)-[A-Za-z]*O-/.test(c),
+    // -O- 输出到 stdout、--spider 只探测、-O /dev/null 不落盘：都保持只读。
+    test: (c) =>
+      matchesInvocation(c, ({ verb, args }) =>
+        verb === "wget" &&
+        !/(?:^|\s)-[A-Za-z]*O-/.test(args) &&
+        !/--spider\b/.test(args) &&
+        !/(?:^|\s)-[A-Za-z]*O\s*\/dev\/null(?:\s|$)/.test(args)),
   },
   {
     danger: "write",
     summary: "进入容器执行命令",
-    // exec 进容器执行什么静态分析看不见；容器内若跟 rm 等，destructive 规则先行命中。
-    test: (c) => /\bdocker\s+exec\b/.test(c),
+    // 有意为之：容器内执行什么静态分析看不见，exec 整体判写（含 cat 这类读）。
+    // 只读模式下连读容器内文件都会被拒，若要放开需按容器命令白名单细分，暂不做。
+    test: (c) => matchesInvocation(c, ({ verb, args }) => verb === "docker" && /^exec\b/.test(args)),
   },
 ];
+
+// ---------- 命令位解析 ----------
+// 动词型规则用的助手：把命令按 ; && || | 切段，取每段命令位的动词（剥 env 赋值、
+// sudo/nohup 等前缀，取 basename），另把 bash/sh/su -c 的引号内容与 $() 替换内容
+// 当嵌入命令继续扫（混淆绕过不能因限定命令位而漏判）。
+
+export interface Invocation {
+  verb: string;
+  args: string;
+}
+
+const SEGMENT_SPLIT = /&&|\|\||[;|]/;
+const COMMAND_PREFIX = new Set(["sudo", "nohup", "env", "nice", "time", "command", "builtin", "exec"]);
+
+export function segmentInvocations(command: string): Invocation[] {
+  const invocations: Invocation[] = [];
+  for (const segment of command.split(SEGMENT_SPLIT)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean);
+    let i = 0;
+    let sawPrefix = false;
+    while (i < words.length) {
+      const word = words[i];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || COMMAND_PREFIX.has(word) || (sawPrefix && word.startsWith("-"))) {
+        if (COMMAND_PREFIX.has(word)) sawPrefix = true;
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i < words.length) invocations.push({ verb: words[i].replace(/^.*\//, ""), args: words.slice(i + 1).join(" ") });
+  }
+  return invocations;
+}
+
+function embeddedCommands(command: string): string {
+  let out = "";
+  for (const m of command.matchAll(/-c\s+(?:"([^"]*)"|'([^']*)')/g)) out += ` ${m[1] ?? m[2] ?? ""}`;
+  for (const m of command.matchAll(/\$\(([^()]*)\)/g)) out += ` ${m[1]}`;
+  return out;
+}
+
+function matchesInvocation(command: string, match: (invocation: Invocation) => boolean): boolean {
+  return segmentInvocations(command).some(match) || segmentInvocations(embeddedCommands(command)).some(match);
+}
 
 /** 文件重定向的目标。`2>&1` 和 `>/dev/null` 不算写文件。指定 prefixes 时只返回命中的目标。 */
 function fileRedirectTarget(command: string, ...prefixes: string[]): string | null {

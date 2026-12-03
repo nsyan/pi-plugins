@@ -42,6 +42,10 @@ describe("classify 命中表", () => {
     ["rsync -a --delete /a/ /b/", "rsync 同步并删除多余文件"],
     ["git push --force origin main", "强制推送覆盖远端分支"],
     ["git push -f origin main", "强制推送覆盖远端分支"],
+    // 命令位与嵌入命令：限定了命令位后这些破坏性路径仍必须命中
+    ["bash -c \"pkill -f java\"", "按名称杀进程"],
+    ["sudo pkill -f java", "按名称杀进程"],
+    ["nohup sh -c 'rsync -a --delete /a/ /b/' > /dev/null 2>&1 &", "rsync 同步并删除多余文件"],
   ];
   for (const [command, summary] of destructive) {
     it(`destructive: ${command}`, () => {
@@ -83,8 +87,10 @@ describe("classify 命中表", () => {
     ["tar xf x.tar.gz -C /srv", "打包或解包归档"],
     ["curl -o /tmp/f http://x", "curl 下载或上传到文件"],
     ["curl -sO http://x/f", "curl 下载或上传到文件"],
+    ["curl -sS http://x -o/tmp/f", "curl 下载或上传到文件"],
     ["wget http://x/f.zip", "wget 下载文件"],
     ["docker exec web nginx -s reload", "进入容器执行命令"],
+    ["rsync --dry-run -a --delete /a/ /b/", "rsync 同步文件"],
   ];
   for (const [command, summary] of write) {
     it(`write: ${command}`, () => {
@@ -92,7 +98,13 @@ describe("classify 命中表", () => {
     });
   }
 
-  for (const command of ["ls -la", "df -h", "systemctl status nginx", "docker ps", "cat /etc/hosts", "ls 2>/dev/null", "ls 2>&1", "rm --help", "tar -tzf x.tar.gz", "tar tf x.tar.gz", "crontab -l", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/", "wget -qO- http://x"]) {
+  for (const command of ["ls -la", "df -h", "systemctl status nginx", "docker ps", "cat /etc/hosts", "ls 2>/dev/null", "ls 2>&1", "rm --help", "tar -tzf x.tar.gz", "tar tf x.tar.gz", "crontab -l", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/", "wget -qO- http://x",
+    // 回归：文件名/参数位不能被当成命令（v0.1.6 曾把这些误判成破坏性/写）
+    "ls /srv/unlink", "cat unlink.conf", "grep -c shred /etc/app.conf", "ls /var/log/pkill.log",
+    "grep -r \"docker exec\" /var/log/syslog", "cat rsync.conf", "find / -name '*.tar' -newer a", "grep -r unlink x",
+    // wget/curl 健康检查只读用法不能判写
+    "wget --spider http://127.0.0.1:8080/health", "wget -q -O /dev/null http://127.0.0.1:8080/health", "curl -sfo /dev/null http://x", "curl -sf http://x/health"
+  ]) {
     it(`read: ${command}`, () => {
       assert.equal(classify(command).danger, "read");
     });
