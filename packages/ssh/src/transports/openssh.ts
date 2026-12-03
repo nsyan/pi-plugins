@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { clipUtf8, parseRemoteHash, remoteHashCommand, sha256File } from "../core/hash.js";
 import { hostKeyFingerprint } from "../core/known-hosts.js";
 import { TransferMismatchError, UnsupportedError, type HostProfile } from "../core/types.js";
+import type { ExecOutcome } from "./ssh2.js";
 
 export function controlPath(): string {
   const dir = join(homedir(), ".pi", "agent", "ssh-cm");
@@ -235,7 +236,7 @@ export interface OpenSshRequest {
   onData?: (chunk: string) => void;
 }
 
-export function execOpenSsh(profile: HostProfile, request: OpenSshRequest): Promise<{ stdout: string; stderr: string; exitCode: number | null; durationMs: number }> {
+export function execOpenSsh(profile: HostProfile, request: OpenSshRequest): Promise<ExecOutcome> {
   const remote = request.cwd ? `cd ${shellQuote(request.cwd)} && ${request.command}` : request.command;
   const args = [
     ...sshOptions(profile),
@@ -277,7 +278,9 @@ export function execOpenSsh(profile: HostProfile, request: OpenSshRequest): Prom
       err.end();
       const text = out.text();
       if (text.length > pushed) request.onData?.(text.slice(pushed));
-      resolve({ stdout: text, stderr: stripSshNoise(err.text()), exitCode: code, durationMs: Date.now() - started });
+      // openssh 断线表现为 ssh 进程以 255 退出（code 是数字，不是 undefined），
+      // 不存在「没拿到退出状态」的路径，connLost 恒为 false。
+      resolve({ stdout: text, stderr: stripSshNoise(err.text()), exitCode: code, durationMs: Date.now() - started, connLost: false });
     });
   });
 }

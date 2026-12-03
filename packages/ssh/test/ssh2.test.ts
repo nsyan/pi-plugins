@@ -49,6 +49,12 @@ function startServer(): Promise<TestServer> {
         channel.on("close", () => {
           openExec -= 1;
         });
+        if (info.command.includes("DROP_CONN")) {
+          // 模拟连接中途断开（keepalive 失败/网络掉线）：不回报退出状态直接断开
+          channel.stdout.write("partial\n");
+          setTimeout(() => connection.end(), 30);
+          return;
+        }
         handleExec(info.command, files, channel);
       };
       session.on("exec", onExec);
@@ -125,6 +131,13 @@ function startServer(): Promise<TestServer> {
 }
 
 function handleExec(command: string, files: Map<string, Buffer>, channel: ServerChannel) {
+  if (command.includes("NO_EXIT_STATUS")) {
+    // 通道异常关闭：不发 exit-status 直接关（进程被信号杀/服务端不回报时，
+    // ssh2 的 channel close 事件不带参数，插件侧拿到的 code 是 undefined）
+    channel.stdout.write("partial\n");
+    channel.close();
+    return;
+  }
   const sum = command.match(/sha256sum '([^']+)'/);
   if (sum) {
     const content = files.get(sum[1]);
@@ -268,6 +281,23 @@ describe("ssh2 pool", () => {
       assert.equal(result.stdout.includes("running"), true);
       assert.equal(result.stdout.includes("SHOULD_NOT"), false);
       assert.equal(result.exitCode, null);
+    });
+
+    it("通道异常关闭（无 exit-status）归一化为 null，不会变成 undefined", async () => {
+      // 回归：ssh2 没收到 exit-status 就关通道时 close 不带参数，此前
+      // exitCode 直接透传 undefined，上层渲染出「退出码 undefined」
+      await pool.connect(profile("web"));
+      const result = await pool.exec("web", { command: "echo NO_EXIT_STATUS", timeoutMs: 5_000 });
+      assert.equal(result.stdout.includes("partial"), true);
+      assert.equal(result.exitCode, null);
+      assert.equal(result.connLost, false);
+    });
+
+    it("连接中途断开能感知（connLost=true），与超时可区分", async () => {
+      await pool.connect(profile("web"));
+      const result = await pool.exec("web", { command: "echo DROP_CONN", timeoutMs: 10_000 });
+      assert.equal(result.exitCode, null);
+      assert.equal(result.connLost, true);
     });
 
     it("空闲到期后连接被关掉", async () => {

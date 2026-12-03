@@ -262,13 +262,13 @@ export function createRuntime(options: RuntimeOptions = {}) {
       const ready = await resolveProfile(host);
       return {
         runner: opensshRunner(ready, signal),
-        put: (localPath: string, remotePath: string) => scpPutVerified(ready, localPath, remotePath, signal),
+        put: (localPath: string, remotePath: string, _onProgress?: (sent: number, total: number) => void) => scpPutVerified(ready, localPath, remotePath, signal),
       };
     }
     await connect(host);
     return {
       runner: poolRunner(host.id, signal),
-      put: (localPath: string, remotePath: string) => pool.put(host.id, { localPath, remotePath, signal }),
+      put: (localPath: string, remotePath: string, onProgress?: (sent: number, total: number) => void) => pool.put(host.id, { localPath, remotePath, signal, onProgress }),
     };
   }
 
@@ -431,7 +431,9 @@ function concrete(profile: HostProfile): HostProfile {
           command: input.command,
           reason: input.reason,
           confirmed: decision === "confirm",
-          exitCode: result.exitCode,
+          // 通道异常关闭时 exitCode 已归一为 null；？? null 是双保险，
+          // 避免 undefined 被 JSON.stringify 静默丢字段。
+          exitCode: result.exitCode ?? null,
           durationMs: result.durationMs,
         });
       }
@@ -696,7 +698,15 @@ function concrete(profile: HostProfile): HostProfile {
       };
       try {
         if (kind === "tar") {
-          await remote.put(input.localPath, plan.partPath);
+          // 上传进度每 5% 一步，避免大制品长时间静默
+          let lastPct = -1;
+          await remote.put(input.localPath, plan.partPath, (sent, total) => {
+            const pct = total > 0 ? Math.floor((sent / total) * 20) : 0;
+            if (pct !== lastPct) {
+              lastPct = pct;
+              step(`上传 ${Math.min(100, pct * 5)}%`);
+            }
+          });
           const listed = await remote.runner.checked(`tar -tzf ${shellQuote(plan.partPath)}`);
           const rejected = rejectArchiveMembers(listed.stdout.split(/\n/), plan.releaseDir);
           if (rejected.length > 0) throw new BoundsError(`压缩包成员越界：${rejected.join(", ")}`);
@@ -892,7 +902,7 @@ function concrete(profile: HostProfile): HostProfile {
       });
       return opened;
     },
-    async get(input: { host?: string; remotePath: string; localPath: string }) {
+    async get(input: { host?: string; remotePath: string; localPath: string; onProgress?: (transferred: number, total: number) => void }) {
       const host = concrete(selectHost(hosts(), input.host));
       if (host.transport === "ftp" || host.transport === "ftps") {
         const result = await ftpGet(await resolveProfile(host), input.remotePath, input.localPath);
@@ -922,7 +932,7 @@ function concrete(profile: HostProfile): HostProfile {
         return result;
       }
       await connect(host);
-      const result = await pool.get(host.id, { remotePath: input.remotePath, localPath: input.localPath });
+      const result = await pool.get(host.id, { remotePath: input.remotePath, localPath: input.localPath, onProgress: input.onProgress });
       appendAudit(auditPath, {
         host: host.name,
         tool: "ssh_get",

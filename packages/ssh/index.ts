@@ -180,7 +180,7 @@ export default function sshExtension(pi: ExtensionAPI) {
       command: Type.String({ description: "远端命令" }),
       host: Type.Optional(Type.String({ description: "主机名。只有一台时可以省略" })),
       cwd: Type.Optional(Type.String({ description: "远端工作目录" })),
-      timeoutSec: Type.Optional(Type.Number({ description: "超时秒数" })),
+      timeoutSec: Type.Optional(Type.Number({ description: "超时秒数（默认 120，上限 3600；超时会杀掉远端命令的进程组）" })),
       reason: Type.Optional(Type.String({ description: "生产主机破坏性操作必填：动机和影响范围" })),
       waitFor: Type.Optional(Type.Object({
         port: Type.Optional(Type.Number()),
@@ -219,7 +219,12 @@ export default function sshExtension(pi: ExtensionAPI) {
           ui: confirmUiOf(ctx),
         });
         flush(true);
-        const status = result.exitCode === null ? "超时或中止" : `退出码 ${result.exitCode}`;
+        // exitCode 已在传输层归一化为 null（undefined 不再出现）；connLost 区分断线与超时
+        const status = result.exitCode === null
+          ? result.connLost
+            ? "连接中断（结果未知，远端命令可能仍在运行）"
+            : "超时或中止"
+          : `退出码 ${result.exitCode}`;
         return text(`${status}\n${result.text}`, { exitCode: result.exitCode, truncated: result.truncated });
       } catch (error) {
         return failure(error);
@@ -270,9 +275,20 @@ export default function sshExtension(pi: ExtensionAPI) {
       localPath: Type.String({ description: "本地保存路径" }),
       host: Type.Optional(Type.String({ description: "主机名" })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, onUpdate) {
       try {
-        const result = await runtime.get(params);
+        let lastAt = 0;
+        let lastBytes = 0;
+        const result = await runtime.get({
+          ...params,
+          onProgress: (done, total) => {
+            const now = Date.now();
+            if (now - lastAt < 100 && done - lastBytes < 8192 && done < total) return;
+            lastAt = now;
+            lastBytes = done;
+            onUpdate?.({ content: [{ type: "text", text: `已传 ${done}/${total}` }], details: { done, total } });
+          },
+        });
         return text(`已下载 ${result.bytes} 字节，sha256 ${result.sha256}`, result);
       } catch (error) {
         return failure(error);

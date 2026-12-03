@@ -99,6 +99,31 @@ const DESTRUCTIVE: Rule[] = [
     summary: "递归放开全部权限",
     test: (c) => /\bchmod\b/.test(c) && /\s-R\b/.test(c) && /\b0*777\b/.test(c),
   },
+  // 以下曾经漏判：只读模式下被当只读命令直接放行（实测 rsync --delete 在
+  // readonly 下成功执行）。按名称杀进程比 kill -9 更危险：模式匹配错了
+  // 会误杀无辜进程。
+  {
+    danger: "destructive",
+    summary: "按名称杀进程",
+    test: (c) => /\b(?:pkill|killall)\b/.test(c),
+  },
+  {
+    danger: "destructive",
+    summary: "删除定时任务",
+    test: (c) => /\bcrontab\b/.test(c) && /\s-r\b/.test(c),
+  },
+  { danger: "destructive", summary: "覆写并删除文件", test: (c) => /\bshred\b/.test(c) },
+  { danger: "destructive", summary: "删除单个文件", test: (c) => /\bunlink\b/.test(c) },
+  {
+    danger: "destructive",
+    summary: "rsync 同步并删除多余文件",
+    test: (c) => /\brsync\b/.test(c) && /--delete\b/.test(c),
+  },
+  {
+    danger: "destructive",
+    summary: "强制推送覆盖远端分支",
+    test: (c) => /\bgit\s+push\b/.test(c) && /(?:--force\b|--mirror\b|--delete\b|(?:^|\s)-f(?:\s|$))/.test(c),
+  },
 ];
 
 const WRITE: Rule[] = [
@@ -144,6 +169,42 @@ const WRITE: Rule[] = [
   },
   { danger: "write", summary: "把输出写入文件", test: (c) => fileRedirectTarget(c) !== null },
   { danger: "write", summary: "执行动态拼接的命令，无法静态确认", test: (c) => /\beval\b/.test(c) },
+  // 下载/同步类曾经漏判为 read（实测 tar czf、curl -o 在 readonly 下成功落盘）
+  { danger: "write", summary: "rsync 同步文件", test: (c) => /\brsync\b/.test(c) },
+  { danger: "write", summary: "推送提交到远端仓库", test: (c) => /\bgit\s+push\b/.test(c) },
+  {
+    danger: "write",
+    summary: "打包或解包归档",
+    // 列表/比对（-t、-d、--list、--diff）仍是读；老式写法 `tar czf x.tar.gz dir` 不带横杠，
+    // 也要能命中（ tar 后第一个 token 就含 c/x/u/r/A）。
+    test: (c) =>
+      /\btar\b/.test(c) &&
+      (/(?:^|\s)-[A-Za-z]*[cxurA]/.test(c) ||
+        /\btar\s+[A-Za-z]*[cxurA]/.test(c) ||
+        /--(?:create|extract|append|update|concatenate|catenate)\b/.test(c)),
+  },
+  {
+    danger: "write",
+    summary: "curl 下载或上传到文件",
+    // -o/-O/-T/--output 落盘才是写；健康检查惯用的 `-o /dev/null` 保持只读。
+    test: (c) =>
+      /\bcurl\b/.test(c) &&
+      /(?:^|\s)-[A-Za-z]*[oOT](?:\s|$)|--output(?:-file)?\b/.test(c) &&
+      !/(?:^|\s)-(?:o|T)\s*\/dev\/null(?:\s|$)/.test(c) &&
+      !/--output(?:-file)?\s+\/dev\/null(?:\s|$)/.test(c),
+  },
+  {
+    danger: "write",
+    summary: "wget 下载文件",
+    // -O- 输出到 stdout（管道场景）仍是读。
+    test: (c) => /\bwget\b/.test(c) && !/(?:^|\s)-[A-Za-z]*O-/.test(c),
+  },
+  {
+    danger: "write",
+    summary: "进入容器执行命令",
+    // exec 进容器执行什么静态分析看不见；容器内若跟 rm 等，destructive 规则先行命中。
+    test: (c) => /\bdocker\s+exec\b/.test(c),
+  },
 ];
 
 /** 文件重定向的目标。`2>&1` 和 `>/dev/null` 不算写文件。指定 prefixes 时只返回命中的目标。 */

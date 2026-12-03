@@ -35,6 +35,13 @@ export interface ExecOutcome {
   exitCode: number | null;
   durationMs: number;
   spillPath?: string;
+  /**
+   * 连接或通道异常关闭且没拿到退出状态：结果不可信。
+   * ssh2 的 _exit.code 初始是 undefined 而非 null（Channel.js），没收到
+   * exit-status 就关通道时 close 事件不带参数——必须归一化，否则上层
+   * `exitCode === null` 的超时判定全部漏掉，渲染出「退出码 undefined」。
+   */
+  connLost?: boolean;
 }
 
 export interface TransferRequest {
@@ -327,7 +334,9 @@ export class Ssh2Pool {
       await new Promise<void>((resolve, reject) => {
         client.sftp((error, sftp) => {
           if (error) return reject(error);
-          sftp.fastGet(request.remotePath, request.localPath, (getError) => {
+          sftp.fastGet(request.remotePath, request.localPath, {
+            step: (transferred: number, _chunk: number, total: number) => request.onProgress?.(transferred, total),
+          }, (getError) => {
             sftp.end();
             if (getError) reject(getError);
             else resolve();
@@ -450,6 +459,14 @@ export class Ssh2Pool {
         let stderr = "";
         let spillPath: string | undefined;
         let finished = false;
+        // 连接断开时 client 的 'close' 一定先于 channel 的 'close'（client.js
+        // 的 socket close 处理里 emit('close') 在 chanMgr.cleanup 之前），
+        // 用这个顺序把「通道没给退出状态」的原因记下来，上层才能区分超时与断线。
+        let connLost = false;
+        const onClientClose = () => {
+          connLost = true;
+        };
+        client.once("close", onClientClose);
         const overBudget = (prospective: number, lines: number) => prospective > 50_000 || lines > 2000;
         const absorb = (which: "out" | "err", chunk: string) => {
           // 预算看的是「加上本块之后」的总量。只看已累积量的话，
@@ -469,6 +486,7 @@ export class Ssh2Pool {
           if (finished) return;
           finished = true;
           clearTimeout(timer);
+          client.off("close", onClientClose);
           request.signal?.removeEventListener("abort", abort);
           resolve({ ...outcome, spillPath });
         };
@@ -496,7 +514,7 @@ export class Ssh2Pool {
           const text = errDecoder.write(chunk);
           if (text !== "") absorb("err", text);
         });
-        channel.on("close", (code: number | null) => {
+        channel.on("close", (code: number | null | undefined) => {
           const tailOut = outDecoder.end();
           if (tailOut !== "") {
             absorb("out", tailOut);
@@ -504,7 +522,15 @@ export class Ssh2Pool {
           }
           const tailErr = errDecoder.end();
           if (tailErr !== "") absorb("err", tailErr);
-          finish({ stdout, stderr, exitCode: code, durationMs: Date.now() - started });
+          finish({
+            stdout,
+            stderr,
+            // ssh2 没收到 exit-status 就关通道时 close 不带参数（undefined），
+            // 必须归一化成 null；connLost 区分断线与超时。
+            exitCode: typeof code === "number" ? code : null,
+            durationMs: Date.now() - started,
+            connLost,
+          });
         });
       });
     });

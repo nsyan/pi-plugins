@@ -33,6 +33,15 @@ describe("classify 命中表", () => {
     ["chmod -R 0777 /srv", "递归放开全部权限"],
     [":(){ :|:& };:", "fork 炸弹"],
     ["find /tmp -name '*.log' -delete", "find 删除匹配文件"],
+    // 回归：这批曾被漏判为 read，只读模式下直接放行
+    ["pkill -f java", "按名称杀进程"],
+    ["killall nginx", "按名称杀进程"],
+    ["crontab -r", "删除定时任务"],
+    ["shred -u /tmp/f", "覆写并删除文件"],
+    ["unlink /tmp/f", "删除单个文件"],
+    ["rsync -a --delete /a/ /b/", "rsync 同步并删除多余文件"],
+    ["git push --force origin main", "强制推送覆盖远端分支"],
+    ["git push -f origin main", "强制推送覆盖远端分支"],
   ];
   for (const [command, summary] of destructive) {
     it(`destructive: ${command}`, () => {
@@ -66,6 +75,16 @@ describe("classify 命中表", () => {
     ["apt-get install -y openjdk-21-jre-headless", "安装或卸载软件包"],
     ["apt remove nginx", "安装或卸载软件包"],
     ["echo a > /tmp/x", "把输出写入文件"],
+    // 回归：下载/同步类曾被漏判为 read，readonly 下成功落盘
+    ["rsync -av /a /b", "rsync 同步文件"],
+    ["git push origin main", "推送提交到远端仓库"],
+    ["tar czf x.tar.gz dir", "打包或解包归档"],
+    ["tar -czf x.tar.gz dir", "打包或解包归档"],
+    ["tar xf x.tar.gz -C /srv", "打包或解包归档"],
+    ["curl -o /tmp/f http://x", "curl 下载或上传到文件"],
+    ["curl -sO http://x/f", "curl 下载或上传到文件"],
+    ["wget http://x/f.zip", "wget 下载文件"],
+    ["docker exec web nginx -s reload", "进入容器执行命令"],
   ];
   for (const [command, summary] of write) {
     it(`write: ${command}`, () => {
@@ -73,7 +92,7 @@ describe("classify 命中表", () => {
     });
   }
 
-  for (const command of ["ls -la", "df -h", "systemctl status nginx", "docker ps", "cat /etc/hosts", "ls 2>/dev/null", "ls 2>&1", "rm --help"]) {
+  for (const command of ["ls -la", "df -h", "systemctl status nginx", "docker ps", "cat /etc/hosts", "ls 2>/dev/null", "ls 2>&1", "rm --help", "tar -tzf x.tar.gz", "tar tf x.tar.gz", "crontab -l", "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/", "wget -qO- http://x"]) {
     it(`read: ${command}`, () => {
       assert.equal(classify(command).danger, "read");
     });
