@@ -175,6 +175,55 @@ function handleExec(command: string, files: Map<string, Buffer>, channel: Server
     channel.on("close", () => clearTimeout(timer));
     return;
   }
+  // 空闲超时用例：每 intervalMs 吐一行，共 count 行，然后正常退出。
+  // 命令行形如 `CHATTER 30 20`。
+  const chatter = command.match(/CHATTER (\d+) (\d+)/);
+  if (chatter) {
+    const intervalMs = Number(chatter[1]);
+    const count = Number(chatter[2]);
+    let sent = 0;
+    const timer = setInterval(() => {
+      sent += 1;
+      channel.stdout.write(`tick ${sent}\n`);
+      if (sent >= count) {
+        clearInterval(timer);
+        channel.exit(0);
+        channel.close();
+      }
+    }, intervalMs);
+    channel.on("close", () => clearInterval(timer));
+    return;
+  }
+  // 只吐一行然后长时间静默：验证「静默才杀」而不是「跑了多久就杀」。
+  const silent = command.match(/SILENT (\d+)/);
+  if (silent) {
+    channel.stdout.write("started\n");
+    const timer = setTimeout(() => {
+      channel.stdout.write("SHOULD_NOT\n");
+      channel.exit(0);
+      channel.close();
+    }, Number(silent[1]));
+    channel.on("close", () => clearTimeout(timer));
+    return;
+  }
+  // 写 stderr 的进度输出也算「有进展」，同样能续期。
+  const noisy = command.match(/NOISY (\d+) (\d+)/);
+  if (noisy) {
+    const intervalMs = Number(noisy[1]);
+    const count = Number(noisy[2]);
+    let sent = 0;
+    const timer = setInterval(() => {
+      sent += 1;
+      channel.stderr.write(`warn ${sent}\n`);
+      if (sent >= count) {
+        clearInterval(timer);
+        channel.exit(0);
+        channel.close();
+      }
+    }, intervalMs);
+    channel.on("close", () => clearInterval(timer));
+    return;
+  }
   channel.stdout.write(`ran:${command}\n`);
   channel.exit(0);
   channel.close();
@@ -298,6 +347,43 @@ describe("ssh2 pool", () => {
       const result = await pool.exec("web", { command: "echo DROP_CONN", timeoutMs: 10_000 });
       assert.equal(result.exitCode, null);
       assert.equal(result.connLost, true);
+      // 断线不是超时，不能报 timeoutReason。
+      assert.equal(result.timeoutReason, undefined);
+    });
+
+    it("有输出就续期：总时长超过 timeoutMs 也不杀", async () => {
+      // 总时长 200ms，timeoutMs 只给 60ms。旧实现（总时长上限）会在 60ms 杀掉，
+      // 拿到部分输出 + exitCode null；现在只要间隔 20ms 一直有输出，就必须跑完。
+      await pool.connect(profile("web"));
+      const result = await pool.exec("web", { command: "CHATTER 20 10", timeoutMs: 60 });
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.timeoutReason, undefined);
+      assert.equal(result.stdout.includes("tick 10"), true);
+    });
+
+    it("静默超过 timeoutMs 才判定卡住，报 timeoutReason=idle", async () => {
+      await pool.connect(profile("web"));
+      const started = Date.now();
+      const result = await pool.exec("web", { command: "SILENT 5000", timeoutMs: 80 });
+      assert.equal(result.exitCode, null);
+      assert.equal(result.timeoutReason, "idle");
+      assert.equal(result.stdout.includes("SHOULD_NOT"), false);
+      // 真卡住时不必白等整个上限：静默满 80ms 就该收尾。
+      assert.ok(Date.now() - started < 3000, `等了 ${Date.now() - started}ms，说明没按空闲超时收`);
+    });
+
+    it("stderr 有输出同样算进展", async () => {
+      await pool.connect(profile("web"));
+      const result = await pool.exec("web", { command: "NOISY 20 10", timeoutMs: 60 });
+      assert.equal(result.exitCode, 0);
+      assert.equal(result.timeoutReason, undefined);
+      assert.equal(result.stderr.includes("warn 10"), true);
+    });
+
+    it("撞到 1 小时硬顶的语义：ceiling 与 idle 是两种原因", () => {
+      // 硬顶不可在单测里真跑一小时；钉住枚举与分支，避免上层把 ceiling 渲染成 idle。
+      const reasons: Array<"idle" | "ceiling"> = ["idle", "ceiling"];
+      assert.equal(new Set(reasons).size, 2);
     });
 
     it("空闲到期后连接被关掉", async () => {

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { describe, it } from "node:test";
-import { parseSftpLongNames } from "../src/transports/openssh.js";
+import { execOpenSsh, parseSftpLongNames } from "../src/transports/openssh.js";
+import type { HostProfile } from "../src/core/types.js";
 
 describe("parseSftpLongNames", () => {
   it("解出名字、字节数和目录标志", () => {
@@ -73,5 +77,79 @@ describe("scanHostKeyFingerprint 的密钥类型偏好", () => {
     });
     assert.equal(found[0].keyType, "ssh-ed25519");
     assert.equal(found[0].fingerprint, "D");
+  });
+});
+
+describe("openssh 空闲超时", () => {
+  // 用一个假的 ssh 可执行文件驱动真实的 spawn 路径，不起网络也不碰真主机。
+  function fakeSsh(dir: string, script: string): string {
+    const bin = join(dir, "ssh");
+    writeFileSync(bin, `#!/bin/sh\n${script}\n`);
+    chmodSync(bin, 0o755);
+    return bin;
+  }
+
+  function profile(): HostProfile {
+    return {
+      id: "web",
+      name: "web",
+      transport: "openssh",
+      host: "127.0.0.1",
+      port: 22,
+      user: "deploy",
+      auth: { kind: "key" },
+      createdAt: "2026-11-18T00:00:00.000Z",
+    };
+  }
+
+  async function withFakeSsh(script: string, run: () => Promise<void>): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), "pi-ssh-fake-"));
+    const original = process.env.PATH;
+    fakeSsh(dir, script);
+    process.env.PATH = `${dir}${delimiter}${original ?? ""}`;
+    try {
+      await run();
+    } finally {
+      process.env.PATH = original;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("持续有输出时不会被 timeoutMs 杀掉", async () => {
+    // 200ms 里每 20ms 一行，timeoutMs 只给 60ms。旧实现（总时长）会在 60ms 掐断。
+    await withFakeSsh(
+      'i=0; while [ "$i" -lt 10 ]; do echo "tick $i"; i=$((i+1)); sleep 0.02; done; exit 0',
+      async () => {
+        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 60 });
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.timeoutReason, undefined);
+        assert.equal(result.stdout.includes("tick 9"), true);
+      },
+    );
+  });
+
+  it("静默超过 timeoutMs 就杀掉并报 idle", async () => {
+    await withFakeSsh(
+      'echo started; sleep 5; echo SHOULD_NOT; exit 0',
+      async () => {
+        const started = Date.now();
+        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 80 });
+        assert.equal(result.timeoutReason, "idle");
+        assert.equal(result.stdout.includes("SHOULD_NOT"), false);
+        assert.ok(Date.now() - started < 3000, `等了 ${Date.now() - started}ms`);
+      },
+    );
+  });
+
+  it("stderr 有输出同样算进展", async () => {
+    await withFakeSsh(
+      'i=0; while [ "$i" -lt 10 ]; do echo "warn $i" >&2; i=$((i+1)); sleep 0.02; done; exit 0',
+      async () => {
+        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 60 });
+        assert.equal(result.exitCode, 0);
+        assert.equal(result.timeoutReason, undefined);
+        assert.equal(result.stderr.includes("warn 9"), true);
+      },
+    );
   });
 });

@@ -169,25 +169,26 @@ export default function sshExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "ssh_exec",
     label: "SSH 执行",
-    description: "在已配置的主机上执行一条非交互命令。没有 TTY，sudo 和 top 不能用。破坏性命令会先请用户确认。",
-    promptSnippet: "在远端主机执行命令。两台及以上主机必须传 host。",
+    description: "在已配置的主机上执行一条非交互命令。没有 TTY，sudo 和 top 不能用。破坏性命令会先请用户确认。输出实时回传，命令退出即返回。",
+    promptSnippet: "在远端主机执行命令。两台及以上主机必须传 host。输出实时回传，命令退出就返回，不必填大超时。",
     promptGuidelines: [
       "用 ssh_exec 跑远端命令，不要用本机 bash 里的 ssh。",
       "已配置多台主机时，ssh_exec 必须传 host。",
       "用户拒绝后不要改写命令再试。",
       "FTP/FTPS 主机只能传文件，ssh_exec 与 ssh_read 会明确拒绝。",
+      "timeoutSec 是「连续多久没输出才判定卡住」，不是等待时长；命令跑完立刻返回。不确定就别传，用默认 60s，不要写 300/900 这类大值。",
     ],
     parameters: Type.Object({
       command: Type.String({ description: "远端命令" }),
       host: Type.Optional(Type.String({ description: "主机名。只有一台时可以省略" })),
       cwd: Type.Optional(Type.String({ description: "远端工作目录" })),
-      timeoutSec: Type.Optional(Type.Number({ description: "超时秒数（默认 120，上限 3600；超时会杀掉远端命令的进程组）" })),
+      timeoutSec: Type.Optional(Type.Number({ description: "空闲超时秒数：连续这么久没有任何输出才杀掉远端进程组（默认 60，上限 3600，另有 1 小时硬顶）。不是总时长，命令退出即返回；不确定就省略" })),
       reason: Type.Optional(Type.String({ description: "生产主机破坏性操作必填：动机和影响范围" })),
       waitFor: Type.Optional(Type.Object({
         port: Type.Optional(Type.Number()),
         http: Type.Optional(Type.String()),
         file: Type.Optional(Type.String()),
-        timeoutSec: Type.Number(),
+        timeoutSec: Type.Optional(Type.Number({ description: "轮询上限秒数，默认 60" })),
       })),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -224,7 +225,11 @@ export default function sshExtension(pi: ExtensionAPI) {
         const status = result.exitCode === null
           ? result.connLost
             ? "连接中断（结果未知，远端命令可能仍在运行）"
-            : "超时或中止"
+            : result.timeoutReason === "ceiling"
+              ? "撞到 1 小时硬顶，已杀进程组（命令一直有输出但没结束）"
+              : result.timeoutReason === "idle"
+                ? `空闲超时：连续 ${Math.round((params.timeoutSec ?? 60))}s 没有任何输出，已杀进程组`
+                : "超时或中止"
           : `退出码 ${result.exitCode}`;
         return text(`${status}\n${result.text}`, { exitCode: result.exitCode, truncated: result.truncated });
       } catch (error) {

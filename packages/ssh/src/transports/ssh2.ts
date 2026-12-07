@@ -8,6 +8,7 @@ import type { Client, ConnectConfig } from "ssh2";
 
 const { Client: SshClient } = createRequire(import.meta.url)("ssh2") as typeof import("ssh2");
 import { wrapSudo, wrapWithWatchdog } from "../core/guard.js";
+import { clampIdleMs, startIdleTimer, type IdleTimer } from "../core/timeout.js";
 import { StringDecoder } from "node:string_decoder";
 import { clipUtf8, parseRemoteHash, remoteHashCommand, sha256File } from "../core/hash.js";
 import { hostKeyFingerprint } from "../core/known-hosts.js";
@@ -20,6 +21,10 @@ const KEEPALIVE_MS = 30 * 1000;
 export interface ExecRequest {
   command: string;
   cwd?: string;
+  /**
+   * 空闲超时（不是总时长）：连续这么久没有任何输出才杀掉进程组。
+   * 缺省 60s，上限 3600s，另有 1 小时绝对硬顶。
+   */
   timeoutMs?: number;
   signal?: AbortSignal;
   onData?: (chunk: string) => void;
@@ -42,6 +47,11 @@ export interface ExecOutcome {
    * `exitCode === null` 的超时判定全部漏掉，渲染出「退出码 undefined」。
    */
   connLost?: boolean;
+  /**
+   * 超时原因：`idle` 是连续 timeoutMs 没有输出，`ceiling` 是撞到 1 小时绝对硬顶。
+   * 只表示「本地定时器到期」，看门狗是否真的杀掉了进程组看 exitCode 与 stdout。
+   */
+  timeoutReason?: "idle" | "ceiling";
 }
 
 export interface TransferRequest {
@@ -463,6 +473,7 @@ export class Ssh2Pool {
         // 的 socket close 处理里 emit('close') 在 chanMgr.cleanup 之前），
         // 用这个顺序把「通道没给退出状态」的原因记下来，上层才能区分超时与断线。
         let connLost = false;
+        let timeoutReason: "idle" | "ceiling" | undefined;
         const onClientClose = () => {
           connLost = true;
         };
@@ -482,35 +493,45 @@ export class Ssh2Pool {
           if (which === "out") stdout = (stdout + chunk).slice(-50_000);
           else stderr = (stderr + chunk).slice(-50_000);
         };
+        // watchdog 在下面赋值；finish 可能在它之前被调用（通道立刻关闭），用可选链兜底。
+        let watchdog: IdleTimer | undefined;
         const finish = (outcome: ExecOutcome) => {
           if (finished) return;
           finished = true;
-          clearTimeout(timer);
+          watchdog?.stop();
           client.off("close", onClientClose);
           request.signal?.removeEventListener("abort", abort);
-          resolve({ ...outcome, spillPath });
+          resolve({ ...outcome, spillPath, timeoutReason });
         };
         const abort = () => {
           channel.close();
           finish({ stdout, stderr, exitCode: null, durationMs: Date.now() - started });
         };
-        const timeoutMs = request.timeoutMs ?? 120_000;
-        const timer = setTimeout(() => {
-          channel.close();
-          finish({ stdout, stderr, exitCode: null, durationMs: Date.now() - started });
-        }, timeoutMs);
+        // 空闲超时：收到输出就续期。总时长上限是「没有任何输出」而不是「跑了多久」，
+        // 所以长任务只要有进展就不会被杀；真卡住的命令几十秒内就结束，不必白等。
+        watchdog = startIdleTimer({
+          idleMs: clampIdleMs(request.timeoutMs),
+          onExpire: (reason) => {
+            timeoutReason = reason;
+            channel.close();
+            finish({ stdout, stderr, exitCode: null, durationMs: Date.now() - started });
+          },
+        });
         request.signal?.addEventListener("abort", abort, { once: true });
         // 命令输出可能含中文：块边界不等于字符边界，逐块 toString 会切出替换符。
         // 用 StringDecoder 续接，close 时 end() 冲掉残留的半个字符。
         const outDecoder = new StringDecoder("utf8");
         const errDecoder = new StringDecoder("utf8");
         channel.on("data", (chunk: Buffer) => {
+          watchdog.touch();
           const text = outDecoder.write(chunk);
           if (text === "") return;
           absorb("out", text);
           request.onData?.(text);
         });
         channel.stderr.on("data", (chunk: Buffer) => {
+          // stderr 也算「有进展」：编译告警、进度条常写在这里。
+          watchdog.touch();
           const text = errDecoder.write(chunk);
           if (text !== "") absorb("err", text);
         });

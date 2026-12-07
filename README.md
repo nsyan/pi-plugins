@@ -62,8 +62,8 @@ pnpm install                              # 安装 workspace 依赖
 pnpm test                                 # 运行全部包的测试
 
 # 单包
-pnpm --filter @nsyan/db  test             # 238 项
-pnpm --filter @nsyan/ssh test             # 255 项
+pnpm --filter @nsyan/db  test             # 255 项
+pnpm --filter @nsyan/ssh test             # 264 项
 pnpm --filter @nsyan/db  typecheck
 pnpm --filter @nsyan/ssh typecheck
 ```

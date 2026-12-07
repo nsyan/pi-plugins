@@ -2,6 +2,41 @@
 
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+> 以下改动已提交进仓库，但**尚未升版本、也未发布到 npm**（npm 上 db 仍为 `1.3.8`、ssh 仍为 `0.1.7`）。
+> 装的是 npm 版本时用不到这些行为，需等下一次发版。
+
+### Fixed（packages/db）—— Redis 切库误判与结果形状
+
+- **`SELECT <db>` 切库被误判为写**：`SELECT` 不在读白名单里，于是可写模式下索要 `reason`、只读模式下直接被拦。现将其列为**会话命令**：既不算写、也不被只读模式拦
+- **`SELECT` 前缀夹带写命令被整体放行**：`SELECT 15 FLUSHALL` 此前只要认了前缀就整条放行。现改为**先剥前缀、再按剩余命令判定**，`FLUSHALL` 仍命中恒拒
+- **`SSCAN` / `HSCAN` / `ZSCAN` 未进只读白名单**：只读模式下对 hash / set / zset 做增量遍历被误判为写。三者已补入白名单
+- **`SELECT` 前缀没落到本次建连的 `dbIndex`**：插件每次查询都新建连接，此前切库只打了标签、实际仍连原库。现 `SELECT n` 真正作用于本次建连
+
+### Added（packages/db）—— Redis 结果按命令成形
+
+- 新增 `shapeResult`：`SCAN`/`SSCAN`/`HSCAN`/`ZSCAN` 把**游标单独一列、元素逐行展开**（此前游标与 key 数组挤在一格 JSON 里）；`HGETALL` / `ZRANGE ... WITHSCORES` 配对成列；`INFO` 按行拆分
+- **测试**：新增 `SELECT` 判定矩阵、`shapeResult` 形状与 `executeOn` 切库回归用例，测试 238 → 255
+
+### Changed（packages/ssh）—— `timeoutSec` 改为空闲超时
+
+- **超时语义从「总时长上限」改为「空闲超时」**：此前是一个从命令启动开始计时的 `setTimeout`，到点就杀，于是持续有输出的长任务（构建、`logrotate -d`、服务启动日志）会在总时长到达那一刻被误杀，而真卡住的命令又要白等满整个上限——模型只能靠猜一个大值（300 / 900）来规避前者，代价是后者更严重。现在收到任何输出（stdout 与 stderr）都重新计时，只有连续 N 秒一个字都没有才判定卡住并杀进程组
+- **默认值 120s → 60s**：绝大多数命令几十毫秒就返回，命令退出即返回，`timeoutSec` 是上限而非等待时长；上限仍为 3600s，另加 **1 小时绝对硬顶**（防止 `tail -f` 这类永远有输出的命令无限占着通道）
+- **新增 `core/timeout.ts`**：`idleTimeoutMs`（秒入参，给 runtime 用）与 `clampIdleMs`（毫秒入参，给传输层用）两个收口函数，加 `startIdleTimer` 看门狗。两条入口单位不同是有意为之——早期直接把毫秒喂给按秒解析的函数，80ms 被当成 80s
+- **`ExecOutcome.timeoutReason`**：`idle` / `ceiling` 两种原因分开上报，结果文案从笼统的「超时或中止」改为「空闲超时：连续 Ns 没有任何输出，已杀进程组」/「撞到 1 小时硬顶」
+- **openssh 传输到期自行 settle**：本地 `ssh` 进程被 `SIGTERM` 后，它派生的子进程可能仍占着 stdout/stderr 管道，`close` 要等管道 EOF 才触发，调用方会一直挂着。现在到期立即收尾，2s 后补 `SIGKILL`
+- **`waitFor.timeoutSec` 改为可选**，缺省 60s；确认框与 `ssh_exec` 描述/guideline 同步说明「这是空闲超时，不确定就省略，不要填大值」
+- **测试**：新增 `timeout.test.ts` 13 条（默认值、非法值退回、上限、touch 续期、续期后静默仍到期、硬顶报 `ceiling`、stop 后不复活、毫秒/秒单位）；`ssh2.test.ts` 新增 4 条（持续输出不杀、静默才报 `idle`、stderr 也算进展、断线不误报 `timeoutReason`）；`openssh.test.ts` 用假 `ssh` 脚本驱动真实 spawn 路径新增 3 条；测试 264 → 284
+
+### Changed（packages/ssh）—— 传输进度带 MB 与百分比
+
+- 新增 `core/format.ts` 的 `formatBytes` / `formatProgress`，按 1024 进制输出 MB 并带百分比
+- `ssh_put` 进度与结果文案从裸字节数改为「已传 12.0 MB / 40.0 MB (31%)」
+- `ssh_get` 进度文案改用「已下载」动词，结果改为「已下载 40.0 MB」
+- `ssh_deploy` 上传步骤与 5% 进度统一走同一格式化，不再只报百分比
+- **测试**：新增 `format.test.ts` 9 条，覆盖单位边界、99% 不提前满、超报收口与 total 未知，测试 255 → 264
+
 ## [ssh 0.1.7] - 2026-12-03
 
 ### Fixed（packages/ssh）—— 命令分级误判与进度节流

@@ -4,7 +4,7 @@
 不是单测的替代——单测管纯函数与边界，这份管「装上之后在真机上到底能不能用」。
 
 - 关联文档：设计 `../specs/2026-11-18-ssh-plugin-design.md`；缺陷记录 `2026-11-18-ssh-e2e-test-report.md`
-- 最近一次全量执行：2026-11-18（0.1.3），结论见报告 §10
+- 最近一次全量执行：2026-11-18（0.1.3），结论见报告 §10。**0.1.4–0.1.7 尚未按本手册重新全量执行**（0.1.4 的部署残留、0.1.5 的清理、0.1.6 的 skills 加载、0.1.7 的命令位解析与断线感知都只有单测兜底）
 - 历史真机：`root@10.2.9.58`（Ubuntu 20.04.6，dash，有 setsid/bash/nc/curl/wget，sudo 免密，9001 有 nginx）
 
 ---
@@ -47,6 +47,7 @@ grep '"version"' ~/.pi/agent/npm/node_modules/@nsyan/ssh/package.json
 - [ ] 工具列表里能看到 13 个：`ssh_hosts` `ssh_exec` `ssh_sudo` `ssh_ls` `ssh_read` `ssh_put` `ssh_get` `ssh_deploy` `ssh_rollback` `ssh_tunnel` `ssh_doctor` `ssh_scan_sources` `ssh_host_save`
 - [ ] `ssh_doctor` 输出包含：node 版本、`ssh2 可用`、openssh 三件套路径、`known_hosts 目录可写`、`审计目录可写`、钥匙串说明
 - [ ] **没有**「Failed to load extension」日志
+- [ ] **随包 skill 已加载**（0.1.6）：启动时**没有** `description is required` 类诊断；可用技能里能看到 `deploy`（0.1.0–0.1.5 两个 skill 因缺 frontmatter 一直被静默丢弃）
 
 > 这一步失败时不要往下测。历史上最常见的原因是装了占位包 `0.0.0-stage`（插件页显示「已安装」但「已解析资源」为空）。
 
@@ -150,6 +151,12 @@ grep '"version"' ~/.pi/agent/npm/node_modules/@nsyan/ssh/package.json
 - [ ] `seq 1 100` 不截断
 - [ ] **中文输出不出替换符**：`printf '中文日志：部署成功 ✅\n'` → 原样返回，无 `\uFFFD`
 - [ ] **大段中文不切字**：造一个 600KB 单行中文文件，`ssh_read` 读出后应**全部是完整汉字**（历史上这里出过 U+FFFD）
+- [ ] **断线不等于超时**（0.1.7）：执行中拔网 / 杀本机 sshd，结果应渲染「连接中断（结果未知，远端命令可能仍在运行）」，而不是「退出码 undefined」或「超时」
+- [ ] 通道无 exit-status 关闭时，退出码归一化为 `null` 而非 `undefined`（审计 JSON 里字段不丢）
+- [ ] **传输进度**（0.1.7）：传 20MB+ 文件，进度行形如 `已传 12.0 MB / 40.0 MB (31%)`，**不是裸字节数**、不刷屏（约 10 次/秒）、完成时必报最后一行
+- [ ] `ssh_get` 大文件有「已下载 …」进度（历史上全程静默，看起来像卡死）
+- [ ] `total` 未知时不渲染 `已传 5/0`
+- [ ] `ssh_deploy` 上传按每 5% 报一步，且文案与 `ssh_put` 一致
 
 `waitFor` 三条件：
 
@@ -185,7 +192,19 @@ grep '"version"' ~/.pi/agent/npm/node_modules/@nsyan/ssh/package.json
 - [ ] `read`：`ls` `cat` `grep` `git status` `git log` `git checkout main`（切分支）
 - [ ] `write`：`cp` `mv` `chmod` `chown` `tee` `truncate` `sed -i` `echo x > f` `systemctl restart`
 - [ ] `write`（0.1.3 补的，历史上漏判）：`mkdir` `touch` `ln` `git checkout -- .`
+- [ ] `write`（0.1.7 补的）：`rsync`（不带 `--delete`）`git push` `tar` 打包/解包 `curl` 落盘 `wget` `docker exec`
 - [ ] `destructive`：`rm` `dd of=` `kill -9` `mkfs` `docker rm` `reboot` `find -delete`
+- [ ] `destructive`（0.1.7 补的）：`pkill` `killall` `crontab -r` `shred` `unlink` `rsync --delete` `git push --force`
+
+### 4.1.1 命令位解析（0.1.7 修复，重点）
+
+0.1.7 前这批规则是**全文子串匹配**，文件名/参数位会被误判。逐条核对：
+
+- [ ] `ls /srv/unlink` / `cat unlink.conf` → **read**，只读模式放行（历史上被判 destructive 拒绝）
+- [ ] `grep -c shred /etc/app.conf` / `grep -r "docker exec" /var/log/syslog` → **read**
+- [ ] `find / -name '*.tar'` → **read**
+- [ ] 嵌入命令仍要漏判：`bash -c "pkill -f java"` / `nohup sh -c 'rsync -a --delete /a/ /b/'` / `echo $(rm -rf /var)` → 仍判 destructive
+- [ ] 边界用法：`rsync --dry-run`、`wget --spider`、`wget -O /dev/null`、`curl -o/tmp/f`（贴写形式）、`curl -sfo /dev/null` → 前两者不判 destructive，后三者不误判为写
 
 ### 4.2 确认级别
 
@@ -272,6 +291,7 @@ grep '"version"' ~/.pi/agent/npm/node_modules/@nsyan/ssh/package.json
 - [ ] 重启命令失败 → 同样回退（历史 P1：这条路径曾不回退）
 - [ ] `keepReleases` 生效，旧版本被清理，`.pi-ssh-backup` **不被删**
 - [ ] 压缩包含 `..` 或绝对路径 → 整包拒绝（守卫）
+- [ ] **被拒绝后无残留**（0.1.5）：越界包 / 解包失败 / `tar -tzf` 读不出成员时，`releases/` 下**不留本次 `<ts>` 与 `<ts>.part`**，且不碰其他版本
 - [ ] 合法 tar 包**不被误拒**（历史 P0：尾空行曾让所有合法包被拒）
 - [ ] `df` 读不到剩余空间 → 取消部署
 - [ ] 没有 `deploy` 布局 → 拒绝并指路
@@ -334,7 +354,7 @@ grep '"version"' ~/.pi/agent/npm/node_modules/@nsyan/ssh/package.json
 
 ```bash
 cd packages/ssh
-npx tsx --test "test/**/*.test.ts"      # 当前 182 项
+npx tsx --test "test/**/*.test.ts"      # 当前 264 项
 npx tsc -p tsconfig.typecheck.json      # 0 error
 ```
 

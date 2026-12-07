@@ -35,6 +35,7 @@ AI：ssh_deploy { host: "web-01", localPath: "./dist.tar.gz", reason: "..." }
 - **安全三件套**：危险命令分级确认（read / write / destructive）、JSONL 审计（1MB 滚动，保留 7 份）、known_hosts 校验（未知指纹先摆给人核对）
 - **部署是一等公民**：`releases/<ts>` + `current` 软链剧本，重启或健康检查失败**自动切回上一版**；`ssh_rollback` 手动回退 release 或单个文件
 - **进程看门狗**：命令跑在自己的进程组，通道断开 / 超时 → `TERM` → 2s 后 `KILL`；dash 远端用 `setsid` 建组
+- **空闲超时**：`timeoutSec` 是「连续多久没输出才算卡住」，有输出（含 stderr）就续期，命令退出立刻返回；默认 60s，另有 1 小时绝对硬顶
 - **零运行时耦合**：`src/core` 与 `src/transports` 不 import 任何 pi 模块，可单独复用
 
 ## 📦 安装
@@ -91,7 +92,7 @@ AI：ssh_scan_sources → 解析 ~/.ssh/config 与项目部署文件 → ssh_hos
 | `ssh_exec` | 执行一条非交互命令 | 无 TTY；破坏性命令先确认；可带 `waitFor`（port / http / file） |
 | `ssh_sudo` | 用 sudo 执行 | 密码本地掩码输入，不进命令文本、不进审计 |
 | `ssh_ls` / `ssh_read` | 列目录 / 按行读文件 | 走 SFTP；`read` 默认 200 行，单次 ≤200 行或 512KB，按 UTF-8 边界截断 |
-| `ssh_put` / `ssh_get` | 上传 / 下载 | 先写 `.part` → 双端 sha256 → 转正；覆盖前备份并确认；**不接受目录** |
+| `ssh_put` / `ssh_get` | 上传 / 下载 | 先写 `.part` → 双端 sha256 → 转正；覆盖前备份并确认；**不接受目录**；进度按 MB + 百分比上报 |
 | `ssh_deploy` | 按主机 `deploy` 布局发布 | 只认配置里的重启命令与健康检查；支持 `dryRun`、`tar` / `file` 两种剧本 |
 | `ssh_rollback` | 回滚 release 或恢复文件 | release 回滚也跑健康检查；`.part` 残留不会被当成 release |
 | `ssh_tunnel` | 端口转发（local / remote） | 仅 ssh2；只绑 `127.0.0.1`；每次调用都确认 |
@@ -168,6 +169,8 @@ SSH 管理（N 台，活动 xxx）
 | 用户拒绝 | 抛错并明确写「不要换一种写法重试」，命令确实没执行 |
 | 未知主机密钥 | 先失败并摆出指纹，人确认后才写 `known_hosts`；`changed` / `revoked` 直接硬失败 |
 | 进程清理 | 看门狗独占 fd 3，通道 EOF 即组杀；无 job control 也无 `setsid` 时降级并在 stderr 说明 |
+| 断线感知 | 连接中断渲染「连接中断（结果未知，远端命令可能仍在运行）」，与超时可区分；无 exit-status 关闭时退出码归一化为 `null` |
+| 空闲超时 | `timeoutSec` 默认 60s、上限 3600s；到期渲染「空闲超时：连续 Ns 没有任何输出，已杀进程组」，撞 1 小时硬顶则单独说明。不是总时长，长任务只要持续有输出就不会被杀 |
 | 输出预算 | 超 50KB 或 2000 行 → 全文落 `/tmp/pi-ssh-<ts>.log`，结果里给路径 |
 
 ## 📦 部署与回滚
@@ -236,6 +239,27 @@ npm install @nsyan/ssh@latest --registry=https://registry.npmjs.org
 </details>
 
 <details>
+<summary><b>命令结果显示「连接中断（结果未知）」</b></summary>
+
+这不是超时。连接在命令跑完前断了（网络、sshd 重启、本机休眠），**远端命令可能仍在运行**，结果无法确认。
+
+- 与超时的区别：超时能确定看门狗已杀进程组；断线不能。
+- 恢复连接后先用 `ps -ef` 核对远端状态，再决定是否重跑（写类命令直接重跑可能做两遍）。
+- 如果只看到「退出码 undefined」，那是 0.1.6 及更早的缺陷（通道无 exit-status 关闭时未归一化），升到 0.1.7+ 即可。
+
+</details>
+
+<details>
+<summary><b>命令一直在跑，超时会不会误杀</b></summary>
+
+不会。`timeoutSec` 是**空闲超时**，不是总时长：只要还有输出（stdout 或 stderr），计时器就重新开始。持续输出的构建、`logrotate -d`、服务启动日志都能跑到底，命令退出时立刻返回，不必为了保险填一个很大的值。
+
+- 真卡住（连续 N 秒一个字都没有）才会被杀，默认 60s；`timeoutSec` 缺省就够用，不要写 300 / 900 这类大值。
+- 唯一的总时长约束是 1 小时绝对硬顶，防止 `tail -f` 这类永远有输出的命令无限占着通道；撞上时结果里会单独说明是硬顶而不是空闲超时。
+
+</details>
+
+<details>
 <summary><b>远端进程超时后仍在跑</b></summary>
 
 看门狗杀的是自己的进程组。如果命令内部用 `setsid` 建了新会话（如 `setsid sh -c '…' &`），它会逃出组杀。这类长任务请在命令里自带 `timeout`，见[已知限制](#-已知限制)。
@@ -253,7 +277,7 @@ openssh 传输跑在 `BatchMode=yes` 下，无法交互式输入。这类主机�
 
 ```bash
 pnpm install
-pnpm --filter @nsyan/ssh test        # tsx --test + node:test，255 项
+pnpm --filter @nsyan/ssh test        # tsx --test + node:test，264 项
 pnpm --filter @nsyan/ssh typecheck   # tsc，0 error
 ```
 

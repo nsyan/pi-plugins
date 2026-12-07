@@ -4,6 +4,7 @@ import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { shellQuote, wrapWithWatchdog } from "../core/guard.js";
+import { clampIdleMs, startIdleTimer } from "../core/timeout.js";
 import { StringDecoder } from "node:string_decoder";
 import { clipUtf8, parseRemoteHash, remoteHashCommand, sha256File } from "../core/hash.js";
 import { hostKeyFingerprint } from "../core/known-hosts.js";
@@ -231,6 +232,7 @@ export function stripSshNoise(text: string): string {
 export interface OpenSshRequest {
   command: string;
   cwd?: string;
+  /** 空闲超时（不是总时长）：连续这么久没有任何输出才杀。缺省 60s，上限 3600s。 */
   timeoutMs?: number;
   signal?: AbortSignal;
   onData?: (chunk: string) => void;
@@ -252,38 +254,73 @@ export function execOpenSsh(profile: HostProfile, request: OpenSshRequest): Prom
     const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
     const out = collect(child.stdout);
     const err = collect(child.stderr);
-    const timer = request.timeoutMs
-      ? setTimeout(() => child.kill("SIGTERM"), request.timeoutMs)
-      : undefined;
-    const abort = () => child.kill("SIGTERM");
-    request.signal?.addEventListener("abort", abort, { once: true });
-    // 中文输出的块边界续接见 collect()；onData 只在解出完整字符后回调。
+    let settled = false;
+    let timeoutReason: "idle" | "ceiling" | undefined;
     let pushed = 0;
-    child.stdout.on("data", () => {
+
+    const push = () => {
       const text = out.text();
       if (text.length > pushed) {
         const delta = text.slice(pushed);
         pushed = text.length;
         request.onData?.(delta);
       }
-    });
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+    };
+
+    const settle = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      watchdog.stop();
       request.signal?.removeEventListener("abort", abort);
       out.end();
       err.end();
-      const text = out.text();
-      if (text.length > pushed) request.onData?.(text.slice(pushed));
+      push();
       // openssh 的断线表现为 ssh 进程以 255 退出（code 是数字，不是 undefined），
       // 正常没有「通道关了却拿不到退出状态」的路径，connLost 恒为 false。
       // 例外：ssh 进程被 SIGKILL（如 OOM）时 code 为 null，上层会渲染成
       // 「超时或中止」——低概率，接受。
-      resolve({ stdout: text, stderr: stripSshNoise(err.text()), exitCode: code, durationMs: Date.now() - started, connLost: false });
+      resolve({ stdout: out.text(), stderr: stripSshNoise(err.text()), exitCode: code, durationMs: Date.now() - started, connLost: false, timeoutReason });
+    };
+
+    // 空闲超时：本地 ssh 进程收到输出就续期。
+    // 注意信号路径——SIGTERM 只能杀掉本地 ssh 客户端，远端进程靠 watchdog 脚本
+    // 看到 fd 3 的 EOF 自己清理（同 wrapWithWatchdog 的设计）。
+    //
+    // 到期后必须自己 settle，不能等 child 的 close：子进程被 SIGTERM 杀掉后，
+    // 它派生的进程（真实 ssh 会 fork 出转发/多路复用子进程）可能还占着
+    // stdout/stderr 管道，close 要等管道 EOF 才触发，调用方会一直挂着。
+    const watchdog = startIdleTimer({
+      idleMs: clampIdleMs(request.timeoutMs),
+      onExpire: (reason) => {
+        timeoutReason = reason;
+        child.kill("SIGTERM");
+        // 2s 后还没退就 SIGKILL，避免 SIGTERM 被忽略时吊死。
+        const hard = setTimeout(() => child.kill("SIGKILL"), 2000);
+        hard.unref?.();
+        settle(null);
+      },
     });
+    const abort = () => {
+      child.kill("SIGTERM");
+      settle(null);
+    };
+    request.signal?.addEventListener("abort", abort, { once: true });
+    // 中文输出的块边界续接见 collect()；onData 只在解出完整字符后回调。
+    child.stdout.on("data", () => {
+      watchdog.touch();
+      push();
+    });
+    child.stderr.on("data", () => {
+      // 编译告警、进度条常写 stderr，同样算有进展。
+      watchdog.touch();
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      watchdog.stop();
+      reject(error);
+    });
+    child.on("close", (code) => settle(code));
   });
 }
 

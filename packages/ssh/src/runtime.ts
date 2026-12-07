@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { appendAudit, defaultAuditPath } from "./core/audit.js";
 import { backupLocation, checkReleaseId, discardPartialCommand, healthLoopCommand, planRelease, rejectArchiveMembers, releaseIdNow, staleBackups } from "./core/deploy.js";
 import { waitCommand, type WaitFor } from "./core/wait.js";
+import { idleTimeoutMs } from "./core/timeout.js";
 import { loadHosts } from "./core/config.js";
 import { formatBytes, formatProgress } from "./core/format.js";
 import { shellQuote, withinRoot } from "./core/guard.js";
@@ -100,9 +101,8 @@ function tail(text: string, spillPath?: string): { text: string; truncated: bool
 }
 
 function boundedTimeoutMs(requested: number | undefined, fallback: number | undefined): number {
-  const seconds = requested ?? fallback ?? 120;
-  if (!Number.isFinite(seconds) || seconds <= 0) return 120_000;
-  return Math.min(3600, Math.floor(seconds)) * 1000;
+  // 语义是「空闲超时」而非总时长，收口逻辑统一在 core/timeout.ts。
+  return idleTimeoutMs(requested, fallback);
 }
 
 export function createRuntime(options: RuntimeOptions = {}) {
@@ -380,7 +380,7 @@ function concrete(profile: HostProfile): HostProfile {
           command: input.command,
           notes: [
             `传输：${host.transport}${isProdHost(host) ? "（生产主机）" : ""}`,
-            input.timeoutSec ? `超时：${input.timeoutSec}s` : undefined,
+            `空闲超时：${Math.round(boundedTimeoutMs(input.timeoutSec, host.defaults?.timeoutSec) / 1000)}s 无输出才杀（不是总时长）`,
           ].filter((item): item is string => Boolean(item)),
         });
       }
@@ -396,10 +396,11 @@ function concrete(profile: HostProfile): HostProfile {
         }, { required: true });
       }
       const command = input.waitFor ? `${input.command} && ${waitCommand(input.waitFor)}` : input.command;
+      const idleMs = boundedTimeoutMs(input.timeoutSec, host.defaults?.timeoutSec);
       const request = {
         command,
         cwd: input.cwd,
-        timeoutMs: boundedTimeoutMs(input.timeoutSec, host.defaults?.timeoutSec),
+        timeoutMs: idleMs,
         signal: input.signal,
         onData: input.onData,
       };
@@ -437,6 +438,7 @@ function concrete(profile: HostProfile): HostProfile {
           // 避免 undefined 被 JSON.stringify 静默丢字段。
           exitCode: result.exitCode ?? null,
           durationMs: result.durationMs,
+          timeoutReason: result.timeoutReason,
         });
       }
       return { ...result, text: output.text, truncated: output.truncated, spillPath: output.spillPath };
