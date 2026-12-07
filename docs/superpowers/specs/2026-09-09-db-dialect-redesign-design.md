@@ -4,6 +4,22 @@
 状态：已通过（2026-09-09 联合评审：设计 review + 计划 review 两轮；同日结合现有代码复审修订，见文末修订记录）
 范围：`pi-extensions/packages/db`（重命名为 `db` 的原 db-plugin）
 
+> ⚠️ **本文是 2026-09-09 的历史快照，部分内容已被后续版本推翻。以 `src/` 代码与 `packages/db/README.md` 为准。**
+>
+> 已知与实现不一致的地方（阅读时请跳过或对照右侧现状）：
+>
+> | 本文位置 | 当时的设想 | 现状 |
+> |---|---|---|
+> | §1 非目标（第 26 行） | MongoDB 等其他数据库不做 | **已支持 MongoDB 与 Neo4j**，共 10 个方言、6 个家族 |
+> | §8.5 整节 | 终端正则提取：`parsers.ts` / `spring.ts` / `placeholders.ts` / `scoring.ts` / `candidates.ts` | **v1.3.0 整体废弃**，改为会话 AI 驱动（仅 `tree.ts` / `walker.ts` / `trust.ts` / `validate.ts`） |
+> | §8.5 方言指纹 | 每个方言声明 `fingerprints: { urlPatterns, configKeys }` | **已从代码删除**（零消费者） |
+> | §8.5 隐私承诺（第 343 行） | 密码只在 TUI 补录、不进模型上下文 | **扫描场景已变**：配置文件原文会进上下文，见 `docs/USAGE.md` §扫描建连 |
+> | §4.1 硬限制 | `DROP TABLE/DATABASE` 永久禁止 | 扩为 `DROP TABLE/DATABASE/SCHEMA`；另新增 `highRisk`（DDL/授权/会话设置/写文件/副作用函数在 `never` 策略下仍确认）与审计 fail-closed（v1.3.7） |
+> | §4.2 Redis 只读白名单 | 列了 20 个命令 | 已补 `SSCAN`/`HSCAN`/`ZSCAN` 与 `PING`/`TIME`/`ECHO`/`LOLWUT`/`LASTSAVE`；新增 `SELECT` 切库会话命令语义 |
+> | §9 测试策略 | `registry.size` 规模断言 = 8 | 现断言 **10**（`dialects-relational.test.ts`） |
+>
+> 本文未覆盖、后续才定下的东西：读白名单姿态（v1.3.7）、`Verdict.highRisk`、审计 fail-closed、配置原子写、扫描来源可信度评级。
+
 ---
 
 ## 1. 背景与目标
@@ -214,7 +230,9 @@ interface Dialect {
 - **只读检查**：复用关系型的 sql-text.ts 机制（注释剥离 + 逐语句正则），
   写操作识别适配 HiveQL/SparkSQL 的 `INSERT INTO/OVERWRITE`、`CREATE TABLE AS`、
   `LOAD DATA`、`MSCK`、`ALTER` 等关键字
-- **硬限制**：`DROP TABLE/DATABASE` 永久禁止，与只读开关无关
+- **硬限制**：`DROP TABLE/DATABASE/SCHEMA` 永久禁止，与只读开关无关
+  （v1.3.7 补 `SCHEMA`；其余 DDL/授权/会话设置/写文件/副作用函数归入 `highRisk`，
+  `confirm_before_exec=never` 下仍弹确认框，详见 `packages/db/README.md` §安全模型）
 
 ## 5. 新增方言规格
 
@@ -330,6 +348,12 @@ interface Dialect {
 
 ## 8.5 代码扫描建连（`/db scan`，G 阶段）
 
+> ❌ **本节已被 v1.3.0 整体废弃。** 下面描述的终端正则提取（`parsers.ts` / `spring.ts` /
+> `placeholders.ts` / `scoring.ts` / `candidates.ts`）与方言 `fingerprints` 已全部从代码删除。
+> 现行方案是**会话 AI 驱动**：`scan_project_configs` 只返回文件树，由会话模型自行阅读配置并
+> 调 `db_scan_save` 提交候选。现行文档见 `packages/db/README.md` §扫描建连 与
+> `packages/db/docs/USAGE.md` §扫描建连。本节仅作历史记录保留。
+
 从项目源码自动抽取连接信息建连，解决手动录入成本与用户名/密码分散问题。
 
 ### 两种入口（命令 + 触发词，双通道）
@@ -393,7 +417,8 @@ Django / Rails / k8s manifests / IDEA dataSources 后续迭代。
 - **方言集成测试**（可选，标记为需要真实服务）：PG/MySQL/Oracle/DM/Redis/ES/Hive/Spark
   各跑一轮 connect → listTables → describeTable → 只读拦截 → 写确认；CI 中默认跳过
 - **回归**：现有 `/db` 菜单全流程手工回归（新增/编辑/删除/设置/AI 工具）
-- **registry 规模断言**：单测断言 `registry.size` 等于已实现方言数（B 阶段 3，全部完成后 8）；
+- **registry 规模断言**：单测断言 `registry.size` 等于已实现方言数（B 阶段 3，全部完成后 8；
+  **现状为 10**——MongoDB 与 Neo4j 在本文之后加入，断言见 `test/dialects-relational.test.ts`）；
   index.ts 聚合行遗漏时该断言失败，防止“加了文件没生效”
 
 ## 10. 实施里程碑

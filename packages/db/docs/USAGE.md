@@ -105,7 +105,29 @@ SCAN 0 MATCH user:* COUNT 100      # 生产库一律 SCAN，禁 KEYS
 HGETALL myhash
 ```
 
-只读白名单：GET/HGETALL/LRANGE/ZRANGE/SCAN/INFO 等；`FLUSHALL/FLUSHDB/CONFIG/SHUTDOWN` 恒拒。`describe_table` 对 key 返回类型/长度/TTL/内存/编码/值预览。
+**只读白名单**：`GET` `MGET` `HGETALL` `HGET` `HMGET` `HKEYS` `HVALS` `HLEN` `LRANGE` `LLEN` `LINDEX`
+`SMEMBERS` `SCARD` `SISMEMBER` `ZRANGE` `ZSCORE` `ZCARD` `SCAN` **`SSCAN` `HSCAN` `ZSCAN`**
+`TYPE` `TTL` `PTTL` `EXISTS` `STRLEN` `GETRANGE` `INFO` `DBSIZE` `RANDOMKEY` `OBJECT` `MEMORY`
+`PING` `TIME` `ECHO` `LOLWUT` `LASTSAVE`。
+
+> `SSCAN`/`HSCAN`/`ZSCAN` 曾漏在白名单外，被误判为写——只读模式下对 hash / set / zset 做增量遍历会被拦。已在 1.3.8 之后修复。
+
+**切库（`SELECT`）**：插件每次查询都新建连接，所以切库必须写成命令前缀，且**只对本次查询生效**：
+
+```
+SELECT 15 SCAN 0 COUNT 10      # 先切到 15 号库，再执行 SCAN
+SELECT 15                      # 只切库：回报该库 key 数，不执行其他命令
+```
+
+- `SELECT` 属**会话命令**，既不是写也不被只读模式拦；但它后面可以跟真正的写命令（`SELECT 15 FLUSHALL`），所以实现是**剥掉前缀后按剩余命令判定**，不是整体放行。
+- `SELECT` 写在中间（如 `SCAN 0 SELECT 15`）会明确报错并给出正确写法。
+- 库号范围 0~15（Redis 默认 16 个库），越界在建连阶段就报错。
+
+**恒拒命令**（与只读开关无关）：`FLUSHALL` `FLUSHDB` `CONFIG`（一刀切含 `CONFIG GET`，有意从紧）`SHUTDOWN` `SLAVEOF` `REPLICAOF` `DEBUG`。
+
+**结果形状**：按命令给真实列名，不再一律塞成 `value` 一格——`SCAN`/`SSCAN`/`HSCAN`/`ZSCAN` 把游标单独一列、元素逐行展开；`HGETALL`/`ZRANGE ... WITHSCORES` 配对成列；`INFO` 按行拆分。
+
+`describe_table` 对 key 返回类型/长度/TTL/内存/编码/值预览（`MEMORY USAGE` 需 Redis ≥4.0，低版本降级跳过）。
 
 ### Elasticsearch（搜索）
 
@@ -184,6 +206,10 @@ EXPLAIN <SELECT>    VALUES …               TABLE …       HELP
 
 MongoDB 与 Neo4j 侧同理：只有普通 DML（`insert/update/delete/findAndModify/bulkWrite`、Cypher 的 `SET`/`REMOVE`/`DELETE`）
 在 `never` 策略下豁免确认，索引/用户/权限/重命名与未知命令一律按高风险。
+
+**Redis 侧的高风险写**（同样不吃 `never` 豁免）：`EVAL` `EVALSHA` `EVAL_RO` `FCALL` `FCALL_RO` `SCRIPT` `FUNCTION`
+`RESTORE` `MIGRATE` `SWAPDB` `MOVE` `CLUSTER` `ACL` `MODULE` `FAILOVER` `SETEX` `PSETEX` `MSET` `MSETNX`
+`DEL` `UNLINK` `RENAME` `RENAMENX`——这些命令要么不可回滚、要么影响面不可预估。
 
 ### 理由
 

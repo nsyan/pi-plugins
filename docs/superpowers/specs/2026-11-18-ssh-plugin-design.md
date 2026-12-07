@@ -321,7 +321,18 @@ exit $status
 先 `read` 这一行，用管道喂给 `sudo -S -p ''`，然后才进入上面的看门狗循环。密码不进审计明文。
 
 `timeoutSec` 缺省 120，上限 3600；部署类命令由剧本显式给足。
-远端 `sh` 不支持 `set -m` 时，回退为「超时只关通道」，并在结果里明确警告。
+
+> ⚠️ **上面这段脚本是初版口径，已被实现推翻。** 真机（Ubuntu 20.04 + dash）实测发现：
+> dash 下 `set -m` **返回 0 但 job control 未开启**（`$-` 里没有 `m`），`kill -TERM -$pid`
+> 变成 `kill: No such process`，组杀形同虚设。现行实现（`core/guard.ts`）是：
+>
+> 1. **判 `$-` 而非 `set -m` 的退出码**；
+> 2. 无 job control 时用 `setsid` 建独立进程组（`setsid sh -c '<cmd>' &`），`kill -$pgid` 仍有效；
+> 3. 两者都没有时降级为「超时只关通道」，并把降级事实写进 stderr 与 `PI_SSH_NO_GROUP`；
+> 4. sudo 的 heredoc 必须挂在**最外层调用**（子 shell 或 `setsid`）上——嵌进 `sh -c '...'` 的引号里时
+>    `$PI_SSH_PW` 到不了内层（未 export）。
+>
+> 详见文末「第二轮真机回归后的补充（0.1.3）」与 `test/guard.test.ts`。
 
 ### 6.3 审计（`core/audit.ts`）
 追加到 `~/.pi/agent/ssh-audit.jsonl`（0600）：

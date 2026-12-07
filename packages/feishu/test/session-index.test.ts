@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { decodeSessionDir, groupByProject, listByCwd, parseSessionFile, scanSessions, searchIndex } from "../src/core/session-index";
+
+function writeSession(root: string, dir: string, file: string, lines: unknown[]): string {
+  const d = join(root, dir);
+  mkdirSync(d, { recursive: true });
+  const p = join(d, file);
+  writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  return p;
+}
+
+const HDR = (id: string, cwd: string) => ({ type: "session", version: 3, id, timestamp: "2026-12-07T00:00:00.000Z", cwd });
+const U = (id: string, parentId: string | null, text: string) => ({ type: "message", id, parentId, message: { role: "user", content: [{ type: "text", text }] } });
+const A = (id: string, parentId: string, text: string) => ({ type: "message", id, parentId, message: { role: "assistant", content: [{ type: "text", text }] } });
+
+test("decodeSessionDir：目录名解码是有损的（仅作 header.cwd 缺失时的兵底）", () => {
+  assert.equal(decodeSessionDir("--Users-sny-01_work-02_code--"), "/Users/sny/01_work/02_code");
+  // 有损：pi 把 / 编成 -，原路径里的 - （如 pi-plugins）和 _ 无法区分
+  assert.equal(decodeSessionDir("--Users-sny-01_work-02_code-39_pi-pi-plugins--"), "/Users/sny/01_work/02_code/39_pi/pi/plugins");
+  assert.equal(decodeSessionDir("plain"), "plain");
+});
+
+test("parseSessionFile：提取 id/cwd/messageCount/首条/指纹/分支数/压缩数", () => {
+  const root = mkdtempSync(join(tmpdir(), "idx-"));
+  try {
+    const p = writeSession(root, "--w-proj--", "a.jsonl", [
+      HDR("sess-1", "/w/proj"),
+      U("u1", null, "第一个问题"),
+      A("a1", "u1", "回答"),
+      A("a2", "u1", "另一个分支"), // u1 有两个孩子 → 1 个分支点
+      { type: "compaction", id: "cp", parentId: "a1" },
+      { type: "session_info", id: "si", parentId: "cp", name: "我的会话" },
+    ]);
+    const e = parseSessionFile(p)!;
+    assert.equal(e.id, "sess-1");
+    assert.equal(e.cwd, "/w/proj");
+    assert.equal(e.messageCount, 3);
+    assert.equal(e.firstMessage, "第一个问题");
+    assert.equal(e.branchCount, 1);
+    assert.equal(e.compactionCount, 1);
+    assert.equal(e.name, "我的会话");
+    assert.ok(e.fingerprint.size > 0);
+    assert.ok(e.fingerprint.mtimeMs > 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseSessionFile：损坏行跳过、无 header 返回 undefined、空文件返回 undefined", () => {
+  const root = mkdtempSync(join(tmpdir(), "idx-"));
+  try {
+    const good = writeSession(root, "--w-p--", "g.jsonl", [HDR("s", "/w/p"), U("u1", null, "q")]);
+    writeFileSync(good, `${JSON.stringify(HDR("s", "/w/p"))}\n{"broken":\n${JSON.stringify(U("u1", null, "q"))}\n`);
+    const e = parseSessionFile(good)!;
+    assert.equal(e.messageCount, 1, "损坏行跳过，正常行仍统计");
+
+    const noHeader = writeSession(root, "--w-p--", "n.jsonl", [U("u1", null, "q")]);
+    assert.equal(parseSessionFile(noHeader), undefined);
+
+    const empty = writeSession(root, "--w-p--", "e.jsonl", []);
+    assert.equal(parseSessionFile(empty), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scanSessions：遍历目录树、跳过非 jsonl 与非目录", () => {
+  const root = mkdtempSync(join(tmpdir(), "idx-"));
+  try {
+    writeSession(root, "--w-a--", "1.jsonl", [HDR("s1", "/w/a"), U("u1", null, "q1")]);
+    writeSession(root, "--w-b--", "2.jsonl", [HDR("s2", "/w/b"), U("u1", null, "q2")]);
+    writeFileSync(join(root, "stray.jsonl"), JSON.stringify(HDR("s3", "/w/x")) + "\n");
+    writeFileSync(join(root, "--w-a--", "notes.txt"), "ignore");
+    const all = scanSessions(root);
+    assert.equal(all.length, 2, "只扫子目录里的 jsonl");
+    assert.deepEqual(all.map((e) => e.id).sort(), ["s1", "s2"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("scanSessions：不存在的根目录返回空数组", () => {
+  assert.deepEqual(scanSessions("/nonexistent/dir/xyz"), []);
+});
+
+test("searchIndex：按名称/首条/路径命中，优先级 name > firstMessage > cwd", () => {
+  const mk = (over: any) => ({ id: "s", path: "/p", cwd: "/w/proj", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, ...over });
+  const entries = [
+    mk({ id: "a", name: "deploy 修复", firstMessage: "无关", cwd: "/w/x" }),
+    mk({ id: "b", firstMessage: "看看 deploy.ts", cwd: "/w/y" }),
+    mk({ id: "c", firstMessage: "无关", cwd: "/w/deploy" }),
+    mk({ id: "d", name: "别的", firstMessage: "别的", cwd: "/w/z" }),
+  ];
+  const hits = searchIndex(entries, "DEPLOY");
+  assert.deepEqual(hits.map((h) => [h.entry.id, h.field]), [["a", "name"], ["b", "firstMessage"], ["c", "cwd"]]);
+  assert.deepEqual(searchIndex(entries, "  "), []);
+});
+
+test("groupByProject + listByCwd：按项目分组、组内与列表均按修改时间倒序", () => {
+  const mk = (id: string, cwd: string, modified: string) => ({ id, path: `/p/${id}`, cwd, messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, modified });
+  const entries = [mk("a", "/w/p1", "2026-12-01T00:00:00Z"), mk("b", "/w/p1", "2026-12-05T00:00:00Z"), mk("c", "/w/p2", "2026-12-03T00:00:00Z")];
+  const g = groupByProject(entries);
+  assert.equal(g.size, 2);
+  assert.deepEqual(g.get("/w/p1")!.map((e) => e.id), ["b", "a"]);
+  assert.deepEqual(listByCwd(entries, "/w/p1").map((e) => e.id), ["b", "a"]);
+});

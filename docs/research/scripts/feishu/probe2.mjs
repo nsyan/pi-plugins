@@ -1,0 +1,11 @@
+import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from "/Users/sny/.npm/_npx/2453649666e7772c/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
+const cwd = "/Users/sny/01_work/02_code/39_pi/pi-plugins";
+const loader = new DefaultResourceLoader({ cwd, agentDir: getAgentDir() });
+await loader.reload();
+const { session, extensionsResult } = await createAgentSession({ cwd, agentDir: getAgentDir(), resourceLoader: loader, sessionManager: SessionManager.create(cwd) });
+await session.bindExtensions({});
+console.log("mcpServers(runtime):", JSON.stringify(extensionsResult.runtime.mcpServers ?? null));
+console.log("tools 含 mcp__:", session.getActiveToolNames().filter(n=>n.startsWith("mcp__")));
+console.log("tools 含 codemode/tool_search:", session.getActiveToolNames().filter(n=>/codemode|tool_search/.test(n)));
+console.log("全部 active tools:", session.getActiveToolNames().length);
+process.exit(0);

@@ -1,0 +1,11 @@
+import { SessionManager } from "/Users/sny/.npm/_npx/2453649666e7772c/node_modules/@earendil-works/pi-coding-agent/dist/index.js";
+import fs from "node:fs";
+const all = await SessionManager.listAll();
+const f = all.sort((a,b)=>b.messageCount-a.messageCount)[0].path;
+const before = fs.statSync(f).mtimeMs;
+const sm = SessionManager.open(f);
+sm.getEntries(); sm.getTree(); sm.getBranch(); sm.buildSessionProjection();
+await new Promise(r=>setTimeout(r,300));
+const after = fs.statSync(f).mtimeMs;
+console.log({file:f.split("/").pop(), before, after, unchanged: before===after});
+process.exit(0);

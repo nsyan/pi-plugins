@@ -2,6 +2,16 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> ✅ **本计划已全部完成（2026-09 至 2026-11）。** 文中 63 个 `- [ ]` 保留原样作为当时的验收清单，
+> 不要当成「待做」——实际交付物见 `packages/db/` 与 `CHANGELOG.md`。
+>
+> 阅读时注意：
+> - Task 中的 `scan/parsers.ts` / `spring.ts` / `placeholders.ts` / `scoring.ts` / `candidates.ts`
+>   与方言 `fingerprints` 已在 v1.3.0 **整体删除**，改为会话 AI 驱动（`tree.ts`/`walker.ts`/`trust.ts`/`validate.ts`）。
+> - 计划写的是 **8 个方言**，后续又加了 MongoDB 与 Neo4j，**现为 10 个**。
+> - 设计层口径（读白名单、`highRisk`、审计 fail-closed、配置原子写）在 v1.3.7 才定下，本计划未包含。
+> - 设计文档 `../specs/2026-09-09-db-dialect-redesign-design.md` 顶部有同样的时效性声明。
+
 **Goal:** 将 `packages/db` 从 PG/MySQL/Oracle 硬编码重构为四家族 Dialect 架构，修复 DROP/只读绕过漏洞，新增 DM/Redis/ES/Hive/Spark 支持，并交付 `/db scan` 与 P0 体验项。
 
 **Architecture:** `src/core/` 放纯逻辑（sql-text、policy、scan、config），`src/dialects/` 放 Dialect 接口 + 4 个家族基类 + 8 个方言，`index.ts` 只保留 pi 接线（工具注册、命令、提示注入）。所有内部 import 沿用现有 `.js` 后缀约定。

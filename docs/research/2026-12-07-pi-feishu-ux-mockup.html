@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi × 飞书 对话态草图（@nsyan/feishu）</title>
+<style>
+:root{
+  --bg:#f5f6f7;--bd:#e5e6eb;--tx:#1f2329;--tx2:#646a73;--tx3:#8f959e;
+  --blue:#3370ff;--wathet:#007dfa;--turq:#14b9a9;--green:#34c724;--orange:#ff8800;--red:#f54a45;
+  --me:#dde8ff;--ok:#34c724;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:#e9eaee;color:var(--tx);
+  font:14px/1.6 -apple-system,"PingFang SC","Hiragino Sans GB","Helvetica Neue",Arial,sans-serif}
+.page{max-width:1240px;margin:0 auto;padding:28px 20px 80px}
+.page-head{max-width:1180px;margin:0 auto 16px}
+.page-head h1{font-size:20px;margin:0 0 4px}
+.page-head .meta{color:var(--tx2);font-size:13px}
+.page-head .meta code{background:#eef0f3;padding:1px 5px;border-radius:4px;font-size:12px}
+.page-head .warn{margin-top:8px;padding:8px 12px;border-left:3px solid var(--orange);background:#fff7e8;font-size:13px;border-radius:0 6px 6px 0}
+.tg{display:inline-flex;gap:0;border:1px solid var(--bd);border-radius:6px;overflow:hidden;margin-top:10px;vertical-align:middle}
+.tg button{border:0;background:#fff;padding:5px 12px;font-size:13px;cursor:pointer;color:var(--tx2)}
+.tg button+button{border-left:1px solid var(--bd)}
+.tg button.on{background:var(--blue);color:#fff}
+.tg .lbl{background:#f2f3f5;padding:5px 10px;font-size:12px;color:var(--tx3);display:flex;align-items:center}
+
+/* ===== 飞书桌面窗口 ===== */
+.lark{display:grid;grid-template-columns:56px 250px 1fr;height:940px;max-width:1180px;margin:0 auto;
+  background:#fff;border:1px solid #d0d3d9;border-radius:12px;overflow:hidden;box-shadow:0 10px 40px rgba(0,0,0,.10);transition:max-width .2s}
+.lark.mobile{grid-template-columns:390px;max-width:390px}
+.lark.mobile .rail,.lark.mobile .side{display:none}
+.rail{background:var(--bg);border-right:1px solid var(--bd);display:flex;flex-direction:column;align-items:center;padding:12px 0;gap:18px;color:var(--tx2)}
+.rail .logo{width:32px;height:32px;border-radius:8px;background:linear-gradient(135deg,#3370ff,#14b9a9);color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:13px}
+.rail i{font-style:normal;font-size:18px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;border-radius:8px}
+.rail i.on{background:#dfe6f5;color:var(--blue)}
+.side{background:var(--bg);border-right:1px solid var(--bd);display:flex;flex-direction:column}
+.side .sh{padding:14px 14px 8px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+.side .sh span:last-child{font-weight:400;color:var(--tx3)}
+.side .ss{margin:0 12px 8px;background:#e9eaf0;border-radius:6px;padding:5px 10px;color:var(--tx3);font-size:13px}
+.ci{display:flex;gap:10px;padding:9px 12px;align-items:center;cursor:default}
+.ci.on{background:#dfe6f5}
+.ci .av{width:36px;height:36px;border-radius:8px;flex:none;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600;font-size:13px}
+.ci .av.bot{background:linear-gradient(135deg,#3370ff,#7b5cff)}
+.ci .av.g1{background:#14b9a9}.ci .av.g2{background:#ff8800}.ci .av.g3{background:#646a73}
+.ci .tx{min-width:0;flex:1}
+.ci .tx b{display:block;font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ci .tx small{display:block;color:var(--tx3);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ci .tm{color:var(--tx3);font-size:11px;flex:none}
+.main{display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+.chd{height:56px;background:#fff;border-bottom:1px solid var(--bd);display:flex;align-items:center;padding:0 18px;gap:10px}
+.chd b{font-size:16px}
+.tag{font-size:11px;padding:1px 7px;border-radius:4px;background:#eef0f3;color:var(--tx2)}
+.tag.live{background:#e8f7e6;color:#1e8e1e}
+.chd .r{margin-left:auto;color:var(--tx3);font-size:13px;display:flex;gap:16px;align-items:center}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:5px}
+.msgs{flex:1;overflow:auto;padding:12px 28px 20px}
+.msgs-in{max-width:760px;margin:0 auto}
+.lark.mobile .msgs{padding:10px 12px 16px}
+.sys{text-align:center;color:var(--tx3);font-size:12px;margin:12px 0}
+.ts{text-align:center;color:var(--tx3);font-size:12px;margin:16px 0 4px}
+.m{display:flex;gap:10px;margin:14px 0;align-items:flex-start}
+.m.me{flex-direction:row-reverse}
+.m .av{width:36px;height:36px;border-radius:8px;flex:none;background:linear-gradient(135deg,#3370ff,#7b5cff);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px}
+.m.me .av{background:#c9d6f2;color:#2b3a5c}
+.bub{background:#fff;border-radius:10px;padding:8px 12px;max-width:560px;white-space:pre-wrap;word-break:break-word;box-shadow:0 1px 1px rgba(0,0,0,.04)}
+.m.me .bub{background:var(--me)}
+.m .stack{min-width:0;max-width:600px;display:flex;flex-direction:column;gap:8px}
+.m.me .stack{align-items:flex-end}
+.card{position:relative;background:#fff;border-radius:10px;border:1px solid #eff0f1;box-shadow:0 1px 2px rgba(31,35,41,.08);overflow:visible;min-width:0}
+.card .in{border-radius:10px;overflow:hidden;background:#fff;border:1px solid #eff0f1}
+.ch{padding:9px 14px;color:#fff;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.ch .sub{font-weight:400;opacity:.9;font-size:12px;white-space:nowrap}
+.t-blue{background:var(--blue)}.t-wathet{background:var(--wathet)}.t-turq{background:var(--turq)}
+.t-orange{background:var(--orange)}.t-red{background:var(--red)}.t-green{background:var(--green)}
+.t-grey{background:#f2f3f5;color:var(--tx)}.t-grey .sub{opacity:.7}
+.cb{padding:12px 14px;font-size:13.5px}
+.cb p{margin:0 0 8px}.cb p:last-child{margin-bottom:0}
+.cb h4{margin:4px 0 6px;font-size:14px}
+.cb ul{margin:4px 0 8px;padding-left:20px}.cb li{margin:2px 0}
+.cb code{font:12px/1.5 "SF Mono",Menlo,Consolas,monospace;background:#f2f3f5;padding:1px 5px;border-radius:4px}
+.cb pre{background:#f5f6f7;border-radius:6px;padding:9px 11px;overflow:auto;font:12px/1.5 "SF Mono",Menlo,Consolas,monospace;margin:6px 0 8px;color:#1f2329}
+.cb table{border-collapse:collapse;font-size:12.5px;margin:6px 0 8px;width:100%}
+.cb th,.cb td{border:1px solid #e5e6eb;padding:4px 8px;text-align:left}
+.cb th{background:#f7f8fa}
+.cb hr{border:0;border-top:1px solid #eff0f1;margin:8px 0}
+.kv{display:grid;grid-template-columns:56px 1fr;gap:3px 10px;font-size:13px}
+.kv div:nth-child(odd){color:var(--tx3)}
+.kv div:nth-child(even){word-break:break-all}
+.tool{display:flex;gap:7px;align-items:center;font-size:12.5px;color:var(--tx2);background:#f7f8fa;border-radius:6px;padding:4px 9px;margin:5px 0}
+.tool code{background:transparent;padding:0}
+.tool .ok{margin-left:auto;color:#1e8e1e;flex:none}
+.tool .chev{color:var(--tx3)}
+.cur{display:inline-block;width:2px;height:14px;background:var(--blue);vertical-align:-2px;margin-left:1px;animation:bl 1s steps(1) infinite}
+@keyframes bl{50%{opacity:0}}
+.cf{display:flex;gap:8px;flex-wrap:wrap;padding:10px 14px 12px;border-top:1px solid #eff0f1;align-items:center}
+.cf .st{color:#1e8e1e;font-size:12.5px}
+.btn{height:28px;padding:0 12px;border-radius:6px;border:1px solid transparent;background:#f2f3f5;color:var(--tx);font-size:13px;display:inline-flex;align-items:center;gap:4px;cursor:default;white-space:nowrap}
+.btn.pri{background:var(--blue);color:#fff}.btn.dgr{background:var(--red);color:#fff}
+.btn.turq{background:var(--turq);color:#fff}.btn.org{background:var(--orange);color:#fff}
+.btn.sm{height:24px;font-size:12px;padding:0 8px}
+.btn.ghost{background:#fff;border-color:#dee0e3}
+.btn.dis{opacity:.45}
+.note{padding:6px 14px 10px;color:var(--tx3);font-size:12px;border-top:1px dashed #eff0f1}
+.note b{color:var(--tx2);font-weight:600}
+.bdg{position:absolute;top:-9px;right:-9px;width:22px;height:22px;border-radius:50%;background:#fff;border:1.5px dashed var(--orange);color:#c2410c;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;z-index:3}
+.bdg::after{content:attr(data-t);position:absolute;top:26px;right:-4px;background:#fff7ed;color:#9a3412;font-size:11px;padding:2px 7px;border-radius:5px;border:1px solid #fed7aa;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s;font-weight:500}
+.bdg:hover::after{opacity:1}
+.file{display:flex;gap:10px;align-items:center;background:#fff;border-radius:10px;padding:10px 12px;width:360px;box-shadow:0 1px 1px rgba(0,0,0,.04)}
+.file .ic{width:36px;height:36px;border-radius:8px;background:#fff1e0;color:#d97706;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;flex:none}
+.file b{display:block;font-size:13.5px;word-break:break-all}
+.file small{color:var(--tx3);font-size:12px}
+.file .dl{margin-left:auto;color:var(--tx2);font-size:18px}
+
+/* 回放卡 */
+.rp-top{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:9px 14px 0;font-size:12px;color:var(--tx3)}
+.rp-top .seg{padding:2px 8px;border-radius:4px;background:#f2f3f5;color:var(--tx2)}
+.rp-top .seg.on{background:var(--blue);color:#fff}
+.rp{padding:4px 14px 10px}
+.rp-u,.rp-b{display:flex;gap:8px;margin:8px 0;align-items:flex-start}
+.rp-u .who,.rp-b .who{flex:none;width:22px;height:22px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;margin-top:1px}
+.rp-u .who{background:#dbe5f7;color:#2b4c8c}.rp-b .who{background:linear-gradient(135deg,#3370ff,#7b5cff);color:#fff}
+.rp .tx{flex:1;min-width:0}
+.rp-u .tx{background:var(--me);border-radius:8px;padding:6px 10px}
+.rp-b .tx{padding:2px 0 2px 2px}
+.rp .fork{display:inline-flex;align-items:center;gap:3px;font-size:11.5px;color:var(--blue);background:#fff;border:1px solid #c9d8ff;border-radius:5px;padding:1px 7px;margin-top:4px}
+.rp-banner{display:flex;gap:7px;align-items:center;font-size:12px;color:var(--tx2);background:#f7f8fa;border-left:3px solid #c9cdd4;padding:4px 10px;margin:8px 0;border-radius:0 6px 6px 0}
+.rp-banner.b{border-left-color:var(--turq)}
+.rp-pg{padding:8px 14px 4px;font-size:12px;color:var(--tx3);display:flex;justify-content:space-between}
+
+/* 生命周期示意 */
+.lc{margin:10px 0 20px 46px;border:1.5px dashed #c9cdd4;border-radius:10px;padding:12px 14px;background:#fbfbfc}
+.lark.mobile .lc{margin-left:0}
+.lc .cap{font-size:12px;color:var(--tx2);margin-bottom:8px}
+.lc-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.lark.mobile .lc-row{grid-template-columns:1fr}
+.lc .card .in{box-shadow:none}
+.lc .card{width:auto}
+
+/* 输入区 */
+.cmp{background:#fff;border-top:1px solid var(--bd);padding:8px 18px 12px}
+.cmp .bar{display:flex;gap:14px;color:var(--tx2);font-size:16px;margin-bottom:4px}
+.cmp .bar span{cursor:default}
+.cmp .inp{color:var(--tx3);font-size:14px;padding:6px 2px;min-height:38px}
+.cmp .hint{display:flex;justify-content:space-between;color:var(--tx3);font-size:11.5px;border-top:1px solid #eff0f1;padding-top:6px}
+.cmp .send{background:var(--blue);color:#fff;border-radius:6px;padding:2px 10px;font-size:12px}
+
+/* 对照表 */
+.legend{max-width:1180px;margin:36px auto 0}
+.legend h2{font-size:17px;margin:0 0 10px}
+.legend table{width:100%;border-collapse:collapse;font-size:13px;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.legend th,.legend td{border-bottom:1px solid #eff0f1;padding:8px 10px;text-align:left;vertical-align:top}
+.legend th{background:#f7f8fa;color:var(--tx2);font-weight:600;font-size:12.5px}
+.legend td:first-child{white-space:nowrap}
+.legend .n{display:inline-flex;width:22px;height:22px;border-radius:50%;border:1.5px dashed var(--orange);color:#c2410c;font-size:11px;font-weight:700;align-items:center;justify-content:center}
+.legend code{font:12px "SF Mono",Menlo,monospace;background:#f2f3f5;padding:1px 5px;border-radius:4px}
+.p0{color:#1e8e1e;font-weight:600}.p1{color:#1d4ed8;font-weight:600}.p2{color:#646a73}
+</style>
+</head>
+<body>
+<div class="page">
+
+<div class="page-head">
+  <h1>Pi × 飞书 对话态草图 — 机器人单聊「Pi」</h1>
+  <div class="meta">对应 <code>docs/research/2026-12-04-pi-feishu-plugin-design.md</code> · 按功能清单（§2.2 P0/P1、§7.2、§8）倒推 · 2026-12-07（二次复核后已删掉被砍掉的代笔模式）</div>
+  <div class="warn">这不是设计稿，是<b>布局示意</b>：卡片配色沿用飞书 CardKit 2.0 的 header template（蓝/浅蓝/青/橙/红/灰），按钮/尺寸按飞书卡片默认样式画。橙色虚线编号与底部对照表是注释，不属于产品。鼠标悬停编号可看说明。</div>
+  <div class="tg">
+    <span class="lbl">视口</span>
+    <button class="on" onclick="vw(this,'desk')">桌面（含侧栏）</button>
+    <button onclick="vw(this,'mob')">手机宽度 390px</button>
+    <button onclick="vw(this,'wide')">对话列 760px</button>
+  </div>
+</div>
+
+<!-- ============ 主窗口 ============ -->
+<div class="lark" id="lark">
+  <div class="rail">
+    <div class="logo">L</div>
+    <i class="on">💬</i><i>📅</i><i>📄</i><i>✅</i><i>👥</i><i>⚙</i>
+  </div>
+  <div class="side">
+    <div class="sh"><span>消息</span><span>⊕</span></div>
+    <div class="ss">🔍 搜索消息</div>
+    <div class="ci on"><div class="av bot">Pi</div><div class="tx"><b>Pi <span class="tag">机器人</span></b><small>bot：✅ 已切换 gpt-5.1 / medium…</small></div><div class="tm">12:06</div></div>
+    <div class="ci"><div class="av g1">联</div><div class="tx"><b>接口联调群</b><small>张三：测试环境今天 17:00 前部署</small></div><div class="tm">12:39</div></div>
+    <div class="ci"><div class="av g2">审</div><div class="tx"><b>发布评审</b><small>张三：回归清单谁有</small></div><div class="tm">昨天</div></div>
+    <div class="ci"><div class="av g3">L</div><div class="tx"><b>Lisa</b><small>[图片]</small></div><div class="tm">周三</div></div>
+  </div>
+  <div class="main">
+    <div class="chd">
+      <b>Pi</b><span class="tag">机器人</span>
+      <div class="r"><span><span class="dot"></span>daemon 在线 · v0.1.0 · pi 1.8.0</span><span>🔍</span><span>⋯</span></div>
+    </div>
+
+    <div class="msgs"><div class="msgs-in">
+
+      <div class="sys">你已添加机器人「Pi」，现在可以开始聊天了</div>
+      <div class="ts">今天 11:58</div>
+
+      <!-- ① 绑定 -->
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="CLI 侧 setup 码 · 空名单拒绝所有人（仅放行 6 位码与进入会话事件）· P0 #1/#8"></div>
+          <div class="in">
+            <div class="ch t-grey"><span>尚未绑定 owner</span><span class="sub">allowlist 为空</span></div>
+            <div class="cb">
+              <p>当前 <code>ownerOpenId</code> / <code>allowedOpenIds</code> 均为空（默认拒绝所有人，含卡片回调；<b>唯一例外</b>：这段时期我只响应这张引导卡和 6 位码）。两步绑定：</p>
+              <div class="kv"><div>1</div><div>在电脑终端运行 <code>pi-feishu setup</code>（填 App ID/Secret，落盘 0600）</div><div>2</div><div>把终端打印的 <b>6 位码</b> 发给我（10 分钟内有效，错 5 次作废）</div></div>
+            </div>
+            <div class="note">不存在「给名单首位用户发码」——名单为空时无人可发，所以引导只能在终端侧。这张卡由「用户进入机器人会话」事件（<code>im.chat.access_event.bot.p2p_chat_entered_v1</code>）触发；绑定后非名单用户私聊回一条「未授权 + 你的 open_id」，群聊静默。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">482913</div></div></div>
+
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="bub">✅ 绑定成功。owner：sny（ou_7f3a…9c）。
+已启用会话索引：1095 个会话 · 41 个项目 · 后台增量更新。</div>
+        <!-- ② 命令 -->
+        <div class="card"><div class="bdg" data-t="命令入口 · P0 #4/#5 · 卡片按钮与斜杠命令等价"></div>
+          <div class="in">
+            <div class="ch t-blue"><span>Pi 命令</span><span class="sub">输入 / 即可看到</span></div>
+            <div class="cb"><div class="kv">
+              <div>/new</div><div>新建会话（可带路径；默认项目取自配置，项目选择器是 P1）</div>
+              <div>/resume</div><div>恢复会话：分页列表 + 搜索名称/首条 + 「查看」回放</div>
+              <div>/switch</div><div>切换当前单聊绑定的会话：<code>/switch 名称 或 #序号</code>，不出列表</div>
+              <div>/name</div><div>给会话命名</div>
+              <div>/model</div><div>切换模型 / 思考强度</div>
+              <div>/browse</div><div>只读回放（对话 / 完整 / 思考 三视图）</div>
+              <div>/stop</div><div>停止当前生成（与卡内「停止」按钮等价）</div>
+              <div>/forget</div><div>解除绑定（不动会话文件）</div>
+              <div>/steer</div><div>插话：不排到本轮结束，下一轮即生效 <span class="tag">P1</span></div>
+              <div>/export</div><div>导出 HTML 发文件 <span class="tag">P1</span></div>
+            </div></div>
+            <div class="cf"><span class="btn pri">新建会话</span><span class="btn">恢复会话</span><span class="btn">回放当前会话</span></div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ③ 新建 -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/new</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="会话绑定卡：项目/模型/思考 · P0 #2/#7 · 默认一个飞书会话=一个 Pi 会话"></div>
+          <div class="in">
+            <div class="ch t-blue"><span>会话已创建</span><span class="sub">绑定到本单聊</span></div>
+            <div class="cb"><div class="kv">
+              <div>项目</div><div><b>pi-plugins</b> <code>~/01_work/02_code/39_pi/pi-plugins</code></div>
+              <div>模型</div><div>magpie · <code>trae-cn/deepseek-v4.1-flash-max</code></div>
+              <div>思考</div><div>high</div>
+              <div>会话</div><div><code>019feb0b-…</code>（新建）· MCP 1 个已连接 · 扩展 11 个已加载</div>
+            </div></div>
+            <div class="cf"><span class="btn">切换模型</span><span class="btn ghost">/help</span></div>
+            <div class="note">「扩展 11 个 / MCP 已连接」是启动自检项：SDK 默认不带 MCP，装配错了这里会显示 0。事件先 ack 再异步冷启动，所以这张卡在 3s 内回得来。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">看一下 packages/ssh/src/core/policy.ts 的 guard 逻辑，总结风险</div></div></div>
+
+      <!-- ④ 最终卡 -->
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="流式卡的最终态 · P0 #3 · §7.2.7 · 工具行折叠、按钮行收尾"></div>
+          <div class="in">
+            <div class="ch t-blue"><span>Pi</span><span class="sub">已完成 · 6.2s · 2 次工具调用</span></div>
+            <div class="cb">
+              <div class="tool">🔧 read <code>packages/ssh/src/core/policy.ts</code><span class="ok">✓ 234 行</span></div>
+              <div class="tool">🔧 grep <code>guard(</code> in src/<span class="ok">✓ 12 处</span></div>
+              <h4>guard 风险摘要</h4>
+              <ul>
+                <li><b>策略判定只看首词</b>：<code>EXPLAIN ANALYZE DELETE</code> 在「可写 + never」下会直执行——历史事故同款，测试矩阵没覆盖非只读档。</li>
+                <li><b>只读开关与连接级强制只读是两条路径</b>：<code>guard.ts:88</code> 只查前者，[prod·强制只读] 连接可被 <code>WITH … DELETE</code> 绕过。</li>
+                <li><b>审计只在确认后写</b>：拒绝路径没有审计行，回溯时看不到「谁试图执行」。</li>
+              </ul>
+              <table><tr><th>位置</th><th>问题</th><th>建议</th></tr>
+                <tr><td><code>policy.ts:41</code></td><td>首词 tokenize 未处理 CTE</td><td>改用 <code>sql-text.ts</code> 的 statement kind</td></tr>
+                <tr><td><code>guard.ts:88</code></td><td>漏查连接级只读</td><td>合并两开关为一个判定</td></tr></table>
+            </div>
+            <div class="cf"><span class="btn pri">继续</span><span class="btn">查看完整过程</span><span class="btn">从这里重试</span><span class="btn ghost">导出 HTML <span class="tag">P1</span></span></div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ④ 生命周期 -->
+      <div class="lc">
+        <div class="cap">↳ 上面这张卡的<b>形成过程</b>（CardKit streaming，同一张卡原地更新）：≥150ms 令牌桶节流 · 单卡 ≤10 次/秒 · 流式期间<b>不能靠回调响应更新卡片</b>（回调本身会送达），所以「停止」= 收到回调即 abort → 关流式 → 用 CardKit API 更新卡片 · 正文近 28KB 自动截断并引导到回放 · 结束信号取 <code>agent_settled</code></div>
+        <div class="lc-row">
+          <div class="card"><div class="in">
+            <div class="ch t-blue"><span>Pi</span><span class="sub">正在生成…</span></div>
+            <div class="cb"><p>我先读 <code>policy.ts</code> 和它的调用方，再给结论。<span class="cur"></span></p></div>
+            <div class="cf"><span class="btn dgr">■ 停止</span></div>
+          </div></div>
+          <div class="card"><div class="in">
+            <div class="ch t-blue"><span>Pi</span><span class="sub">正在生成… t+4.1s</span></div>
+            <div class="cb">
+              <div class="tool">🔧 read <code>policy.ts</code><span class="ok">✓ 234 行</span></div>
+              <div class="tool">🔧 grep <code>guard(</code><span class="ok">✓ 12 处</span></div>
+              <p>结论先说：有 3 处风险。<b>策略判定只看首词</b>，<code>EXPLAIN ANALYZE DELETE</code> 在「可写 + never」下<span class="cur"></span></p>
+            </div>
+            <div class="cf"><span class="btn dgr">■ 停止</span></div>
+          </div></div>
+          <div class="card"><div class="in">
+            <div class="ch t-blue"><span>Pi</span><span class="sub">已完成 · 6.2s</span></div>
+            <div class="cb"><p>（完整正文，见上方最终卡）</p></div>
+            <div class="cf"><span class="btn pri">继续</span><span class="btn">查看完整过程</span><span class="btn">从这里重试</span></div>
+          </div></div>
+        </div>
+      </div>
+
+      <!-- ⑤ 扩展确认 -->
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="P0-A 扩展 UI 宿主：@nsyan/db 的 ctx.ui.confirm → 飞书卡片"></div>
+          <div class="in">
+            <div class="ch t-orange"><span>需要确认 · @nsyan/db</span><span class="sub">写操作</span></div>
+            <div class="cb">
+              <p>模型请求执行 <b>1 条写语句</b>（UPDATE）：</p>
+              <pre>UPDATE jnycc.job_log SET status = 2
+ WHERE status = 1 AND created_at &lt; now() - interval '30 day';</pre>
+              <div class="kv"><div>连接</div><div>江宁一次查[MySQL] · dev</div><div>影响</div><div>预计 12,400 行（模型给出）</div><div>发起</div><div>tool <code>query_database</code> · 本会话第 3 轮</div></div>
+            </div>
+            <div class="cf"><span class="st">✅ sny 已确认 · 12:04:11 · 按钮已失效</span></div>
+            <div class="note">只有 owner 能点；10 分钟不点按「拒绝」处理并把卡片标成已超时；重复点击只回同一张终态卡；挂起期间你发的普通消息排到本轮结束后。没有 UI 宿主时这一步落到 <code>noOpUIContext</code>：<code>confirm→false</code>，写库被静默拒绝——这就是为什么它是 P0 不是 P1。ssh 部署/回滚、db 扫描建连的确认卡同形。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ⑥ 占用 -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/switch ssh-发布回归清单</div></div></div>
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">继续跑一遍回归</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="所有权仲裁 · §7.2.3 · 协作层(登记，按 ctx.mode 门禁) + 非协作层(文件指纹，不一致→resync) · 无 /steal"></div>
+          <div class="in">
+            <div class="ch t-red"><span>会话被占用，未发送</span><span class="sub">owner = tui</span></div>
+            <div class="cb"><div class="kv">
+              <div>会话</div><div>ssh-发布回归清单 <code>2026-12-05T18-20-…</code></div>
+              <div>占用</div><div>终端 pi · pid 44712 · 自 12:01（存活）</div>
+              <div>怎么办</div><div>在终端 <code>/exit</code> 或切到别的会话；释放后这张卡会变成「已释放」，你<b>下一条消息</b>自动接管（不排队、不自动重发）。</div>
+            </div>
+            <p style="margin-top:8px;color:#646a73;font-size:12.5px">另一种情况不走此卡：文件指纹 <code>(size, mtimeMs)</code> 在我上次写入后被改过——说明有不登记的运行时写过它。我会按文件重新同步，然后回你「已同步，请重新发送」。</p></div>
+            <div class="cf"><span class="btn ghost">只读查看该会话</span></div>
+            <div class="note">不提供强制接管：要在终端侧拦输入，脆且易误伤。占用者按登记的 app 提示：终端、pi-web 或其他 worker 各写各的。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ⑦ resume -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/resume</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="/resume 列表卡 · P0 #4 · §7.2.4 后台索引 · 回调 3s 内返回"></div>
+          <div class="in">
+            <div class="ch t-blue"><span>恢复会话</span><span class="sub">范围：当前项目 pi-plugins · 12 个</span></div>
+            <div class="cb">
+              <p style="color:#646a73;font-size:12.5px;margin-bottom:6px">回复 <code>/resume 关键词</code> 搜名称 / 首条 / 项目路径 · 点「全部」切到 41 个项目 / 1095 个会话</p>
+              <table>
+                <tr><td><b>guard 风险评估</b><br><small style="color:#8f959e">今天 12:06 · 7 条 · 绑定中</small></td><td style="width:130px"><span class="btn sm">查看</span> <span class="btn sm pri">继续</span></td></tr>
+                <tr><td><b>ssh 发布回归清单</b><br><small style="color:#8f959e">12-05 18:20 · 3295 条 · 2 个分支</small></td><td><span class="btn sm">查看</span> <span class="btn sm">继续</span></td></tr>
+                <tr><td><b>db 方言重构</b><br><small style="color:#8f959e">12-04 · 412 条 · 已压缩 1 次</small></td><td><span class="btn sm">查看</span> <span class="btn sm">继续</span></td></tr>
+                <tr><td><b>（未命名）</b><br><small style="color:#8f959e">12-03 · 首条：「帮我看下 deploy.ts 的 wait 逻辑」</small></td><td><span class="btn sm">查看</span> <span class="btn sm">继续</span></td></tr>
+                <tr><td><b>达梦 isAllowed 修补</b><br><small style="color:#8f959e">11-30 · 88 条</small></td><td><span class="btn sm">查看</span> <span class="btn sm">继续</span></td></tr>
+              </table>
+            </div>
+            <div class="cf"><span style="color:#8f959e;font-size:12px;margin-right:auto">第 1 / 3 页</span><span class="btn sm dis">上一页</span><span class="btn sm">下一页</span><span class="btn sm ghost">全部项目</span></div>
+            <div class="note">列表来自内存索引（fs.watch 增量），不在回调里跑 <code>listAll()</code>（4.3s &gt; 3s 限制）。点「查看」才 <code>SessionManager.open()</code> 读全文。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ⑧ 回放 -->
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="只读回放卡 · P0 #5/#6/#7 · §7.2.5 游标分页 · 三视图 · 分支/模型切换横幅"></div>
+          <div class="in">
+            <div class="ch t-wathet"><span>回放 · ssh-发布回归清单</span><span class="sub">只读 · 3295 条 · 当前分支</span></div>
+            <div class="rp-top">视图 <span class="seg on">对话</span><span class="seg">完整</span><span class="seg">思考</span><span style="margin-left:auto">原始历史 ⇢</span></div>
+            <div class="rp">
+              <div class="rp-banner">⤷ 分支点 · 这里分出 2 个分支，1 个已放弃（标签 feishu-fork · 12-05 19:02）</div>
+              <div class="rp-u"><div class="who">我</div><div class="tx">把 deploy 的健康检查改成 waitFor file，再跑一遍回归<br><span class="fork">➕ 从这里继续</span></div></div>
+              <div class="rp-b"><div class="who">Pi</div><div class="tx">好，先看 <code>ssh_deploy</code> 现在的健康检查路径，然后改 <code>runtime.ts</code> 的装配。改动面两处：剧本生成、失败回退判定。</div></div>
+              <div class="tool">🔧 edit <code>src/runtime.ts</code> <span class="chev">▸ 3 处修改</span><span class="ok">✓</span></div>
+              <div class="rp-banner">⚙ 模型切换 → gpt-5.1 / medium（12-05 18:41）</div>
+              <div class="rp-b"><div class="who">Pi</div><div class="tx">改完了。回归结果：<b>42 passed</b>，<code>waitFor(port)</code> 超时路径补了一个用例。详见工具输出。</div></div>
+              <div class="tool">🔧 bash <code>pnpm --filter @nsyan/ssh test</code> <span class="chev">▸ 42 passed · 截断 600 字</span><span class="ok">✓ 8.1s</span></div>
+              <div class="rp-u"><div class="who">我</div><div class="tx">rollback 那条也补一下<br><span class="fork">➕ 从这里继续</span></div></div>
+            </div>
+            <div class="rp-pg"><span>第 3 / 63 页 · 游标 <code>e_01J8K…</code></span><span>27.6 / 28 KB</span></div>
+            <div class="cf"><span class="btn sm">上一页</span><span class="btn sm pri">下一页</span><span class="btn sm ghost">完整版 HTML</span><span class="btn sm ghost">展开全部工具</span></div>
+            <div class="note">按字节预算游标分页，「第 n 页」只是位置提示；「对话」视图含工具单行、不含结果，「完整」视图展开工具结果（截断 600 字），「思考」视图显示 reasoning；分支点从树结构推导（飞书分叉不写摘要，只有终端带摘要的 /tree 才有「分支摘要」横幅），被放弃的分支不出现。回放不改文件（mtime 不变）。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ⑨ 分叉 -->
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="分叉确认 · P0 #6 · §7.2.6 navigateTree（同文件内分支）"></div>
+          <div class="in">
+            <div class="ch t-turq"><span>从这里继续？</span><span class="sub">将新建分支</span></div>
+            <div class="cb">
+              <p style="color:#646a73;font-size:12.5px">你点了第 3 页这条：</p>
+              <p style="background:#dde8ff;border-radius:8px;padding:6px 10px;margin:0 0 8px">rollback 那条也补一下</p>
+              <div class="kv"><div>动作</div><div>在同一会话文件内从此条之前新建分支，标签 <code>feishu-fork</code>——<b>你的下一条消息将取代这条</b></div><div>影响</div><div>本单聊绑定切到新分支；旧分支保留，/browse 可见；先过一遍所有权仲裁，终端开着时同样会被拒</div></div>
+            </div>
+            <div class="cf"><span class="btn turq">确认分叉</span><span class="btn ghost">取消</span><span class="btn ghost">另存为新会话</span></div>
+          </div>
+        </div>
+        <div class="bub">✅ 已切换到新分支（leaf <code>e_01J9m…</code>）。直接发消息即可继续。</div>
+      </div></div>
+
+      <!-- ⑩ trust -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/new ~/01_work/02_code/17_bmj/tyjkpt</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="项目信任 · P0-D · §7.2.11 · 未受信 cwd 不加载 .pi/extensions"></div>
+          <div class="in">
+            <div class="ch t-orange"><span>项目信任确认</span><span class="sub">首次在此 cwd 建会话</span></div>
+            <div class="cb"><div class="kv">
+              <div>目录</div><div><code>~/01_work/02_code/17_bmj/tyjkpt</code></div>
+              <div>含</div><div><code>.pi/extensions/</code> 2 个 · <code>.pi/settings.json</code> · skills 0</div>
+              <div>含义</div><div>信任后飞书侧会话会加载它们，与终端 <code>/trust</code> 同义；AGENTS.md 无论信任与否都加载</div>
+            </div></div>
+            <div class="cf"><span class="btn org">信任并记住</span><span class="btn">仅本次</span><span class="btn ghost">不加载项目资源</span></div>
+            <div class="note">终端里 pi 会弹 trust 提示，daemon 没有终端——不补这一步，未受信目录会<b>静默</b>少加载扩展，和终端行为不一致。</div>
+          </div>
+        </div>
+      </div></div>
+
+      <!-- ⑪ 模型 -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/model</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="模型/思考切换 · P0 #7 · 写入会话原生条目，回放显示横幅"></div>
+          <div class="in">
+            <div class="ch t-blue"><span>模型与思考强度</span><span class="sub">当前：deepseek-v4.1-flash-max / high</span></div>
+            <div class="cb">
+              <p style="margin-bottom:6px;color:#646a73;font-size:12.5px">模型</p>
+              <div class="cf" style="border:0;padding:0 0 8px"><span class="btn sm pri">trae-cn/deepseek-v4.1-flash-max ✓</span><span class="btn sm">claude-sonnet-4-5</span><span class="btn sm">gpt-5.1</span><span class="btn sm">deepseek-v4.1-pro</span></div>
+              <p style="margin-bottom:6px;color:#646a73;font-size:12.5px">思考强度</p>
+              <div class="cf" style="border:0;padding:0"><span class="btn sm">off</span><span class="btn sm">minimal</span><span class="btn sm">low</span><span class="btn sm">medium</span><span class="btn sm pri">high ✓</span><span class="btn sm">xhigh</span></div>
+            </div>
+            <div class="note">切换对下一轮生效；写入会话 <code>model_change</code> / <code>thinking_level_change</code> 条目，/browse 里显示为横幅。</div>
+          </div>
+        </div>
+        <div class="bub">✅ 已切换 gpt-5.1 / medium。</div>
+      </div></div>
+
+      <!-- ⑫ 导出 -->
+      <div class="m me"><div class="av">我</div><div class="stack"><div class="bub">/export</div></div></div>
+      <div class="m"><div class="av">Pi</div><div class="stack">
+        <div class="card"><div class="bdg" data-t="HTML 导出 · P1 #12 · pi --export 子进程 → 文件消息（≤30MB）"></div>
+          <div class="in"><div class="file"><div class="ic">HTML</div><div><b>ssh-发布回归清单-2026-12-07.html</b><small>1.2 MB · 由 pi --export 生成 · 含工具渲染</small></div><div class="dl">⬇</div></div></div>
+        </div>
+      </div></div>
+
+    </div></div>
+
+    <div class="cmp">
+      <div class="bar"><span>😀</span><span>@</span><span>📎</span><span>🖼</span><span>⋯</span></div>
+      <div class="inp">发消息给 Pi，输入 / 查看命令</div>
+      <div class="hint"><span>Enter 发送 · Shift+Enter 换行 · 生成中发送 = 排队到本轮结束（followUp）· 「插话」用 /steer</span><span class="send">发送</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 对照表 ============ -->
+<div class="legend">
+  <h2>编号 → 功能点对照</h2>
+  <table>
+    <tr><th>#</th><th>对话中的元素</th><th>功能点</th><th>文档位置</th><th>飞书约束 / 实现要点</th></tr>
+    <tr><td><span class="n">①</span></td><td>未绑定卡 → 回 6 位码</td><td><span class="p0">P0</span> #1 #8 引导与鉴权</td><td>§2.2、§7.2.8</td><td>CLI 侧 setup 打印一次性码；owner/allowlist 皆空 = 拒绝所有人（仅放行 6 位码与进入会话事件）；回调校验 <code>operator.open_id</code>，owner-only 卡只认 owner</td></tr>
+    <tr><td><span class="n">②</span></td><td>命令清单卡</td><td><span class="p0">P0</span> #4 #5 命令入口</td><td>§2.2</td><td>斜杠命令与卡片按钮等价；按钮回调 3s 内响应；带 P1 标签的不在首版</td></tr>
+    <tr><td><span class="n">③</span></td><td>会话绑定卡</td><td><span class="p0">P0</span> #2 #7 · P0-B 自检</td><td>§7.2.12</td><td>一个飞书会话 = 一个 Pi 会话；cwd 来自 /new 参数或配置默认项目；池上限 5、空闲 30min 释放</td></tr>
+    <tr><td><span class="n">④</span></td><td>流式卡 + 三段快照</td><td><span class="p0">P0</span> #3 · §7.2.7</td><td>§7.2.7、§8</td><td>CardKit streaming：≥150ms 节流、≤10 次/秒、卡 ≤30KB/200 组件；流式中不能靠回调响应更新卡片 → 停止 = 回调即 abort、关流式、API 更新；10 分钟无推送自动关流式；28KB 截断引导到回放；<code>agent_settled</code> 收尾；三级降级 CardKit→静态卡→纯文本</td></tr>
+    <tr><td><span class="n">⑤</span></td><td>db 写操作确认卡</td><td><span class="p0">P0-A</span> 扩展 UI 宿主</td><td>§4.8a、§7.2.1</td><td><code>bindExtensions({uiContext, mode:"rpc"})</code>；confirm/select/input → 卡片，仅 owner 可答、10 分钟超时、幂等；缺它 db/ssh 的确认全部被 <code>noOpUIContext</code> 拒绝</td></tr>
+    <tr><td><span class="n">⑥</span></td><td>会话被占用卡</td><td><span class="p0">P0-C</span> 所有权仲裁</td><td>§7.2.3、§8</td><td>协作层 ownership.json + pid（登记按 <code>ctx.mode</code> 门禁，带 mode/app）；非协作层 <code>(size,mtimeMs)</code> 指纹，不一致 resync 不拒绝；释放后下一条消息接管，不排队；无 /steal</td></tr>
+    <tr><td><span class="n">⑦</span></td><td>/resume 列表卡</td><td><span class="p0">P0</span> #4 · §7.2.4</td><td>§7.2.4</td><td>内存索引（fs.watch 增量）；回调里不跑 <code>listAll</code>（4.3s）；搜索只查名称/首条/项目路径；分支数与压缩数索引时顺带统计；行内按钮用 column_set</td></tr>
+    <tr><td><span class="n">⑧</span></td><td>回放卡</td><td><span class="p0">P0</span> #5 #6 #7 · §7.2.5</td><td>§7.2.5、§4.2–4.4</td><td>字节预算游标分页（~28KB/页）；对话含工具单行不含结果 / 完整 / 思考三视图；分支点从树推导、模型切换作横幅；只读，<code>ReadonlySessionManager</code> 约束</td></tr>
+    <tr><td><span class="n">⑨</span></td><td>分叉确认 → 已切换</td><td><span class="p0">P0</span> #6 · §7.2.6</td><td>§7.2.6、§4.6</td><td><code>AgentSession.navigateTree(entryId,{label})</code>，同文件内分支，下一条消息取代该条；先过所有权仲裁；不直接调 <code>SessionManager.branch()</code></td></tr>
+    <tr><td><span class="n">⑩</span></td><td>项目信任卡</td><td><span class="p0">P0-D</span> trust</td><td>§7.2.11、§4.8b</td><td><code>resolveProjectTrust</code>；trust.json 命中放行，否则 owner 卡 + 记住；非交互模式无终端提示</td></tr>
+    <tr><td><span class="n">⑪</span></td><td>模型 / 思考切换卡</td><td><span class="p0">P0</span> #7</td><td>§2.2</td><td>写入 <code>model_change</code>/<code>thinking_level_change</code> 原生条目，回放可见</td></tr>
+    <tr><td><span class="n">⑫</span></td><td>HTML 文件消息</td><td><span class="p1">P1</span> #12</td><td>§4.9</td><td>只能 <code>pi --export</code> 子进程（深导入不可用，用包内 <code>dist/bundle/cli.js</code>）；文件 ≤30MB</td></tr>
+  </table>
+  <p style="color:#646a73;font-size:12.5px;margin-top:10px">未画进去（纯状态/无 UI 或 P2）：<code>/name</code> <code>/forget</code> 的确认小卡（与 ⑨ 同形）、launchd 自启、CardKit 三级降级的静态卡/纯文本形态、P2 网页工作台、定时任务、话题群。附件（P1 #11）复用飞书原生 📎 入口，入站后回一条「已落到 <code>.pi/feishu/inbox/</code>」的小卡。</p>
+</div>
+
+</div>
+<script>
+function vw(btn,mode){
+  const l=document.getElementById('lark');
+  l.classList.toggle('mobile',mode==='mob');
+  document.querySelectorAll('.msgs-in').forEach(e=>{e.style.maxWidth = mode==='wide'?'760px':(mode==='mob'?'100%':'760px');});
+  document.querySelectorAll('.tg button').forEach(b=>b.classList.remove('on'));
+  btn.classList.add('on');
+}
+</script>
+</body>
+</html>
