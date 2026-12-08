@@ -208,9 +208,31 @@ async function start(detach) {
       cwd: pkgRoot,
       env: { ...process.env, FEISHU_LOG_FILE: logPath },
     });
-    writeFileSync(pidPath, `${child.pid}\n`);
+    // pid 由 daemon 自己写（它先抢 daemon.lock 再写 pid）：
+    // 这里抢先写会把「抢锁失败随即退出」的子进程 pid 留在盘上，
+    // status/stop 就会对着一个假 pid，真正在跑的那个反而停不掉。
     child.unref();
-    console.log(`daemon 已后台启动 pid=${child.pid}（日志 ${logPath}，运行时 ${runner.kind}）`);
+    const exit = { code: null, signal: null };
+    child.once("exit", (code, signal) => {
+      exit.code = code;
+      exit.signal = signal;
+    });
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline) {
+      if (exit.code !== null || exit.signal !== null) {
+        throw new Error(
+          `daemon 启动后立即退出（code=${exit.code ?? "-"} signal=${exit.signal ?? "-"}）。` +
+            `常见原因：已有一个 daemon 在跑（看 ${join(cfgDir, "daemon.lock")}）、凭据无效。日志：${logPath}`,
+        );
+      }
+      const alive = isRunning();
+      if (alive) {
+        console.log(`daemon 已后台启动 pid=${readJSON(pidPath, 0)}（日志 ${logPath}，运行时 ${runner.kind}）`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    console.log(`daemon 启动中（pid=${child.pid}），1.5s 内未见 pid 文件；用 pi-feishu logs 看进展`);
     return;
   }
   const child = spawn(process.execPath, args, { stdio: "inherit", cwd: pkgRoot, env: { ...process.env, FEISHU_LOG_FILE: logPath } });
@@ -267,7 +289,25 @@ async function logs(n) {
   console.log(lines.slice(-Number(n)).join("\n"));
 }
 
+/**
+ * doctor 里的 dynamic import 目标是 .ts：仓库里跑靠 Node 22 的 type stripping 能过，
+ * 但**装在 node_modules 下时 Node 直接拒绝**（"Stripping types is currently unsupported
+ * for files under node_modules"），于是真实安装后 doctor 有三个检查恒为 ❌。
+ * 所以 doctor 本体搬到 src/setup/doctor.ts，这里只负责用 tsx 起它。
+ */
 async function doctor() {
+  const runner = await tsRunner();
+  if (!runner) throw new Error("找不到 TS 运行时（tsx/jiti）：npm i -g tsx");
+  const child = spawn(process.execPath, [...runner.args, join(pkgRoot, "src", "setup", "doctor-cli.ts")], {
+    stdio: "inherit",
+    cwd: pkgRoot,
+    env: process.env,
+  });
+  const code = await new Promise((r) => child.on("exit", (c) => r(c ?? 1)));
+  process.exit(code);
+}
+
+async function doctorInline() {
   const checks = [];
   const check = async (name, fn) => {
     try {

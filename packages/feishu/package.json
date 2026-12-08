@@ -55,10 +55,8 @@
     "bot-menu": "node scripts/configure-bot-menu.mjs",
     "prepublishOnly": "npm run typecheck && npm test"
   },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.8.0"
-  },
   "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@larksuiteoapi/node-sdk": "1.77.0",
     "qrcode-generator": "^2.0.4",
     "tsx": "^4.23.13"
