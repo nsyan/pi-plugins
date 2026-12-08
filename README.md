@@ -107,13 +107,42 @@ scripts/release.py ssh --no-install      # 发完不动本机 pi 插件
 
 任何一步失败都会把已改的文件回滚。为什么用 Python 而不是 Node：2FA 下的 `npm publish` 必须有 PTY，Node 标准库拿不到 pty（要原生依赖）。
 
+#### 实时面板（可选扩展，TUI 与 pi-web 都能显示）
+
+发版时想在会话里看到**实时进度条**（而不是翻日志），装一个只读扩展：
+
+```bash
+ln -sf ~/01_work/02_code/39_pi/pi-plugins/scripts/pi-release-widget.ts \
+       ~/.pi/agent/extensions/pi-release-widget.ts
+# 然后在会话里 /reload
+```
+
+它 tail `release.py` 写的 `/tmp/<pkg>-release-<ver>.ndjson`，用 `setWidget` 渲染 3 行；面板标题与状态栏前缀固定为 **「pi插件发布」**（中文短标签，pi-web 不会把它截成 `release-pr…`）：
+
+```
+发布 feishu 0.1.100  ██████████████████████ 100%  完成 · 00:23
+✓ 完成 · PUBLISHED 0.1.100
+✓版本  ✓文件  ✓类型  ✓单测  !publish  ✓registry  ✓pi
+```
+
+- **pi-web 也支持**：pi-web 的扩展 UI 上下文实现了 `setWidget`，把 `widgetLines` 下发到聊天面板（默认展开 3 行，所以这里刻意只输出 3 行，开箱即见、不用点开）
+- 免配置：自动挑 `/tmp` 里最近 15 分钟更新过的 `*-release-*.ndjson`；也可以 `PI_RELEASE_PROGRESS=/path/to.ndjson pi`
+- 空闲时 5s 轮询一次 `/tmp`，跟踪到文件后升到 1s；发布会结束 1 分钟后自动收起
+- **只在该会话显示**：`release.py` 把发起会话（`PI_SESSION_ID`）写进每条进度事件，扩展只在这个会话挂面板；别的会话 tick 到会直接跳过并记一行日志（`想看可 /release-progress <path>`）。终端里直接跑发布时没有会话 id → 哪个会话都不显示（终端本来就有进度）
+- **发布结束后自动收起**：面板与状态栏在结束 15 秒后自动清空（`PI_RELEASE_HIDE_AFTER_MS` 可调）；新会话只对「2 分钟内刚结束」的发布显示一次，不会每次都挂一条「完成」
+- 命令：`/release-progress` 贴卡片、`off` 关面板、`reload` 重载扩展、`<path>` 指定文件
+- **关于 `/reload`**：`pi` CLI 没有 reload 子命令，shell（含发布脚本）**无法**触发会话内 reload；只有会话里的命令上下文可以（`/release-progress reload` 或手动 `/reload`）。发版脚本会在装完新版后提示这一点
+- 类型检查：`packages/feishu/node_modules/.bin/tsc -p scripts/tsconfig.widget.json`（宿主 SDK 类型取 `packages/feishu` 的 devDep）
+- 用 pi 自己的 loader 验证过：`discoverAndLoadExtensions` 加载该扩展 **0 诊断**，命令 `release-progress` 可见
+
+
 ## 🤝 贡献
 
 欢迎提交插件或改进建议。新增插件放在 `packages/` 下，遵循现有包结构与零 pi 运行时依赖的 core/dialects 分层约定。
 
 ## 📜 更新记录
 
-见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.9**、ssh **0.1.8**、feishu **0.1.100**（2026-12-08：feishu 0.1.3 纠正 0.1.2 的修法——宿主 SDK 不能放 `dependencies`（pi 会判 host-provided 违规并弹「duplicate runtime modules」警告），改回 `peerDependencies: "*"` + 运行时按 `PI_PACKAGE_DIR`/全局 npm root/PATH 上的 `pi` 定位宿主那份动态加载；0.1.2 修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，而 daemon 是独立进程且要值导入 `@earendil-works/pi-coding-agent`，0.1.0/0.1.1 因此「插件能勾上、`/feishu` 能开、服务起不来」，现改由 dependencies 自带；同版还修了 `doctor` 在 `node_modules` 下三项恒失败的误报，与 `start --detach` 把崩溃报成成功。db/ssh 修复 `ctx.mode` 不可信：pi-web 从 0.10 起把 `mode` 谎报成 `tui`，db/ssh 的确认框因此在网页里退化成裸 ANSI 面板且无按钮，现改用 `ui.getAllThemes()` 探真伪，非真终端一律退回宿主原生 `confirm()` 渲染同一份 Markdown；feishu 的会话登记随之把 pi-web 记为 `owner=other`，拒绝话术从「请先在终端 /exit」改为「被 pi-web(pid …) 使用」。feishu 另按 pi 1.8.0 / 飞书 SDK 1.77.0 / pi-web 0.21.0 复核修了一批真会出事的缺陷：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB 字节上限、无单实例锁导致消息回两遍，以及 `register-app` 脚本依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）。上一版：feishu **0.1.2**（2026-12-08，修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，daemon 因此起不来，现由 dependencies 自带……该修法在 0.1.3 被纠正）、feishu **0.1.1**（2026-12-08，按 pi 1.8.0 / 飞书 SDK 1.77 / pi-web 0.21 复核修 13 项：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB、无单实例锁导致消息回两遍、`register-app` 依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）、feishu **0.1.0**（2026-12-08，装完在 pi 会话里跑 `/feishu` 走完整个绑定流程：扫码建应用、起 daemon、6 位码绑 owner；含只读回放、分叉、卡片三态、会话所有权仲裁）、db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
+见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.9**、ssh **0.1.8**、feishu **0.1.103**（2026-12-08：feishu 0.1.3 纠正 0.1.2 的修法——宿主 SDK 不能放 `dependencies`（pi 会判 host-provided 违规并弹「duplicate runtime modules」警告），改回 `peerDependencies: "*"` + 运行时按 `PI_PACKAGE_DIR`/全局 npm root/PATH 上的 `pi` 定位宿主那份动态加载；0.1.2 修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，而 daemon 是独立进程且要值导入 `@earendil-works/pi-coding-agent`，0.1.0/0.1.1 因此「插件能勾上、`/feishu` 能开、服务起不来」，现改由 dependencies 自带；同版还修了 `doctor` 在 `node_modules` 下三项恒失败的误报，与 `start --detach` 把崩溃报成成功。db/ssh 修复 `ctx.mode` 不可信：pi-web 从 0.10 起把 `mode` 谎报成 `tui`，db/ssh 的确认框因此在网页里退化成裸 ANSI 面板且无按钮，现改用 `ui.getAllThemes()` 探真伪，非真终端一律退回宿主原生 `confirm()` 渲染同一份 Markdown；feishu 的会话登记随之把 pi-web 记为 `owner=other`，拒绝话术从「请先在终端 /exit」改为「被 pi-web(pid …) 使用」。feishu 另按 pi 1.8.0 / 飞书 SDK 1.77.0 / pi-web 0.21.0 复核修了一批真会出事的缺陷：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB 字节上限、无单实例锁导致消息回两遍，以及 `register-app` 脚本依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）。上一版：feishu **0.1.2**（2026-12-08，修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，daemon 因此起不来，现由 dependencies 自带……该修法在 0.1.3 被纠正）、feishu **0.1.1**（2026-12-08，按 pi 1.8.0 / 飞书 SDK 1.77 / pi-web 0.21 复核修 13 项：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB、无单实例锁导致消息回两遍、`register-app` 依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）、feishu **0.1.0**（2026-12-08，装完在 pi 会话里跑 `/feishu` 走完整个绑定流程：扫码建应用、起 daemon、6 位码绑 owner；含只读回放、分叉、卡片三态、会话所有权仲裁）、db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
 
 ## 📄 许可
 

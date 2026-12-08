@@ -116,10 +116,13 @@ def render(events: list[dict], title: str, width: int = 76) -> str:
         name = re.sub(r"@?\d+\.\d+\.\d+$", "", name).strip()
         return name.strip()
 
+    multi = len({e.get("pkg") for e in events if e.get("pkg")}) > 1
     out = [top, line(f"{bar}  {status}"), "│ " + " " * inner + " │"]
     for ph in phases[-8:]:
         icon = PHASE_ICON.get(ph["level"], "…")
         name = truncate(short_name(ph["name"]), 20)
+        if multi and ph.get("pkg"):
+            name = f"{ph['pkg']}:{name}"
         detail = ph["detail"] or short_name(ph["name"])
         out.append(line(f"{icon} {ph['pct']:3d}%  {pad(name, 20)} {truncate(detail, inner - 28)}"))
     out.append(bottom)

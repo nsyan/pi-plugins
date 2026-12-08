@@ -59,6 +59,10 @@ SPIN_RE = re.compile(r"^[\u2800-\u28ff\s]+")
 
 T0 = time.time()
 
+# 发起发布的那个 pi 会话（pi 会给 bash 工具注入 PI_SESSION_ID）。
+# 扩展据此只在该会话显示进度面板，别的会话不打扰。
+SESSION_ID = os.environ.get("PI_SESSION_ID", "")
+
 
 def elapsed() -> str:
     s = time.time() - T0
@@ -73,10 +77,14 @@ class Progress:
 
     def __init__(self) -> None:
         self.pct = 0
+        self.base = 0.0          # 当前包在总进度里的起点
+        self.span = 100.0        # 当前包占的宽度（多包时平分）
+        self.pkg: str | None = None
         self.log_path: str | None = None
         self._log = None
         self._json = None
         self.phase_name = "start"
+        self.json_path: str | None = None
 
     def open_log(self, path: str) -> None:
         self.log_path = path
@@ -85,7 +93,29 @@ class Progress:
         except OSError:
             self._log = None
 
+    def rename_logs(self, log_path: str, json_path: str) -> None:
+        """版本号算出来后，把日志/NDJSON 改名到最终版本，避免「0.1.101 的进度写进 0.1.100 的文件」。"""
+        for attr, new_path in (("_log", log_path), ("_json", json_path)):
+            handle = getattr(self, attr)
+            old_path = self.log_path if attr == "_log" else self.json_path
+            if handle:
+                handle.close()
+            if old_path and old_path != new_path:
+                try:
+                    if os.path.exists(old_path):
+                        with open(old_path, encoding="utf-8") as src, open(new_path, "a", encoding="utf-8") as dst:
+                            dst.write(src.read())
+                        os.remove(old_path)
+                except OSError:
+                    pass
+            try:
+                setattr(self, attr, open(new_path, "a" if old_path else "w", buffering=1, encoding="utf-8"))
+            except OSError:
+                setattr(self, attr, None)
+        self.log_path, self.json_path = log_path, json_path
+
     def open_json(self, path: str) -> None:
+        self.json_path = path
         try:
             self._json = open(path, "w", buffering=1, encoding="utf-8")
         except OSError:
@@ -98,9 +128,21 @@ class Progress:
         self._log = None
         self._json = None
 
-    def at(self, pct: float) -> "Progress":
-        """推进到某个百分比（只前进不后退）。"""
-        self.pct = max(self.pct, min(100, int(pct)))
+    def begin_pkg(self, pkg: str, base: float, span: float) -> None:
+        self.pkg = pkg
+        self.base = base
+        self.span = span
+
+    def end_pkg(self) -> None:
+        self.pct = max(self.pct, min(100, int(self.base + self.span)))
+        self.pkg = None
+        self.base = 0.0
+        self.span = 100.0
+
+    def at(self, rel: float) -> "Progress":
+        """rel 是「当前包内」的 0–100，按窗口映射成总进度；只前进不后退。"""
+        abs_pct = self.base + self.span * max(0.0, min(100.0, rel)) / 100.0
+        self.pct = max(self.pct, min(100, int(round(abs_pct))))
         return self
 
     def line(self, msg: str = "", *, indent: int = 0, color: str = "") -> None:
@@ -115,9 +157,11 @@ class Progress:
                 "elapsed": elapsed(),
                 "pct": self.pct,
                 "phase": self.phase_name,
+                "pkg": self.pkg,
                 "level": "fail" if color == C_RED else "ok" if color == C_GREEN else "warn" if color == C_YELLOW else "info",
                 "indent": indent,
                 "msg": msg,
+                "session": SESSION_ID,
             }
             self._json.write(json.dumps(event, ensure_ascii=False) + "\n")
 
@@ -467,7 +511,8 @@ def publish(pkg_dir: str, name: str, version: str, otp: str | None, dry: bool) -
         seen_bytes += len(chunk)
         P.at(base_pct + min(top_pct - base_pct, seen_bytes / 200))  # 上传字节推进（粗略）
         for url in re.findall(r"https://www\.npmjs\.com/auth/cli/[\w-]+", text):
-            P.line(f"➜ 需要网页授权，请在浏览器确认：{url}", indent=1, color=C_CYAN)
+            # npm 常先撞 401 再自动重试成功；只在真的需要人时再打扰（这里给「如果卡住」的提示）
+            P.line(f"npm 在走网页授权；若超过 60s 没有进展，请打开确认：{url}", indent=1, color=C_CYAN)
         if not answered and "press enter" in tty_buf.lower():
             answered = True
             os.write(master, b"\n")
@@ -583,118 +628,227 @@ def install_into_pi(name: str, version: str, dry: bool) -> str | None:
 # ---------------------------------------------------------------- 主流程
 
 
+# ---------------------------------------------------------------- 多包驱动
+
+
+def acquire_pkg_lock(pkg: str) -> str:
+    """跨会话同一包发布互斥：release 是本地工具，用 pid 判活的简易锁即可。"""
+    path = f"/tmp/pi-release-{pkg}.lock"
+    for _ in range(2):
+        try:
+            with open(path, "w") as f:
+                f.write(str(os.getpid()))
+            return path
+        except FileExistsError:
+            pass
+        except OSError:
+            return ""
+        try:
+            holder = int(open(path, encoding="utf-8").read().strip() or 0)
+        except (OSError, ValueError):
+            holder = 0
+        if holder and _pid_alive(holder):
+            die(f"{pkg} 正在被另一个进程发布（pid={holder}）。等它结束，或删掉 {path}")
+        try:
+            os.remove(path)  # 残留锁
+        except OSError:
+            pass
+    return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def release_pkg_lock(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+class Target:
+    def __init__(self, pkg: str, old: str, new: str, reason: str, base: float, span: float):
+        self.pkg = pkg
+        self.name = PACKAGES[pkg]["name"]
+        self.dir = os.path.join(REPO, PACKAGES[pkg]["dir"])
+        self.old = old
+        self.new = new
+        self.reason = reason
+        self.base = base
+        self.span = span
+        self.tests = 0
+        self.installed: str | None = None
+        self.published = False
+        self.error: str | None = None
+
+
+def plan_targets(pkgs: list[str], version: str | None, dry: bool) -> list[Target]:
+    """版本计算 + 冲突检查（不写文件）。多包时按包均分进度窗口。"""
+    targets: list[Target] = []
+    span = 100.0 / len(pkgs)
+    for i, pkg in enumerate(pkgs):
+        meta = PACKAGES[pkg]
+        pkg_dir = os.path.join(REPO, meta["dir"])
+        if not os.path.isdir(pkg_dir):
+            die(f"包目录不存在：{pkg_dir}")
+        old = read_json(os.path.join(pkg_dir, "package.json"))["version"]
+        if version:
+            new = version
+            if new == old:
+                parse_version(new)
+                reason = f"指定版本 {new}（重入）"
+            else:
+                check_version(new)
+                if parse_version(new) < parse_version(old):
+                    die(f"{pkg}: 目标版本 {new} 小于当前 {old}")
+                reason = f"指定版本 {new}"
+        else:
+            new, reason = next_version(old)
+            check_version(new)
+        targets.append(Target(pkg, old, new, reason, i * span, span))
+    return targets
+
+
+def release_target(t: Target, args, run_done: list[Target]) -> None:
+    """单个包的完整流水线（文件改写 → 构建 → publish → 等生效 → install），进度映射到 t 的窗口。"""
+    P.begin_pkg(t.pkg, t.base, t.span)
+    pkg_dir, name, edits = t.dir, t.name, Edits()
+    try:
+        P.phase(0, f"{t.pkg}: 同步三处文件")
+        set_package_version(pkg_dir, t.new, edits, args.dry_run)
+        update_changelog(REPO, t.pkg, t.new, edits, args.dry_run, args.allow_empty)
+        update_root_readme(REPO, t.pkg, t.old, t.new, edits, args.dry_run)
+
+        P.phase(12, f"{t.pkg}: 类型检查")
+        if args.dry_run:
+            P.info("[dry-run] 跳过 npx tsc / npm test")
+        else:
+            tsc = os.path.join(pkg_dir, "tsconfig.typecheck.json")
+            if os.path.exists(tsc):
+                code, _ = run_stream(["npx", "tsc", "-p", "tsconfig.typecheck.json"], pkg_dir, mode="summary", pct_from=12, pct_to=30)
+                if code != 0:
+                    die(f"{t.pkg}: typecheck 未通过，发布中止")
+                P.ok("typecheck 通过")
+
+            P.phase(30, f"{t.pkg}: 单测")
+            code, out = run_stream(["npm", "test", "--", "--test-reporter=tap"], pkg_dir, mode="summary", pct_from=30, pct_to=55)
+            fails = re.search(r"^# fail (\d+)$", out, re.M)
+            if code != 0 or (fails and int(fails.group(1)) > 0):
+                die(f"{t.pkg}: 单测未通过，发布中止")
+            m = re.search(r"^# tests (\d+)$", out, re.M)
+            t.tests = int(m.group(1)) if m else 0
+            P.ok(f"单测 {t.tests} 条通过")
+            if t.tests:
+                update_readme_test_count(REPO, t.pkg, t.tests, edits, args.dry_run)
+
+        if args.dry_run:
+            P.ok(f"{t.pkg}: dry-run 计划完成（{t.old} → {t.new}）")
+            return
+
+        publish(pkg_dir, name, t.new, args.otp, False)
+        t.published = True
+        wait_registry(name, t.new, args.wait, False)
+    except SystemExit:
+        if edits.changed:
+            edits.rollback()
+            P.warn(f"{t.pkg}: 已回滚 {len(edits.changed)} 个文件")
+        raise
+    finally:
+        P.end_pkg()
+
+
+def install_targets(targets: list[Target], args) -> None:
+    """pi install 必须串行：三个包都装进 ~/.pi/agent/npm 同一棵树。"""
+    if args.no_install or args.dry_run:
+        return
+    for t in targets:
+        if not t.published:
+            continue
+        t.installed = install_into_pi(t.name, t.new, False)
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="发布 @nsyan/{db,ssh,feishu}")
-    ap.add_argument("package", choices=sorted(PACKAGES))
-    ap.add_argument("--version", help="指定版本（默认按三位计数器 +1）；已是该版本则只发布/校验")
+    ap = argparse.ArgumentParser(description="发布 @nsyan/{db,ssh,feishu}（支持多包顺序发布）")
+    ap.add_argument("packages", nargs="*", choices=sorted(PACKAGES), help="要发布的包（可多个）")
+    ap.add_argument("--all", action="store_true", help="发布全部三个包")
+    ap.add_argument("--version", help="指定版本（多包时要求各包当前 patch 相同）")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不改文件、不发布")
     ap.add_argument("--no-install", action="store_true", help="发完不更新本机 pi 插件")
     ap.add_argument("--otp", help="TOTP 一次性验证码（不给则走网页授权）")
     ap.add_argument("--allow-empty", action="store_true", help="CHANGELOG 的 Unreleased 为空也发")
     ap.add_argument("--allow-dirty", action="store_true", help="允许未提交改动（默认只提示）")
     ap.add_argument("--wait", type=int, default=600, help="等 registry 生效的上限秒数（默认 600）")
-    ap.add_argument("--log", help="进度日志路径（默认 /tmp/<pkg>-release-<ver>.log）")
-    ap.add_argument("--progress-json", help="把进度写成 NDJSON（给卡片渲染/CI 用）")
+    ap.add_argument("--log", help="进度日志路径")
+    ap.add_argument("--progress-json", help="NDJSON 进度路径（默认 /tmp/pi-release-<时间>-<包>.ndjson）")
     args = ap.parse_args()
 
-    meta = PACKAGES[args.package]
-    pkg, pkg_dir, name = args.package, os.path.join(REPO, PACKAGES[args.package]["dir"]), PACKAGES[args.package]["name"]
-    if not os.path.isdir(pkg_dir):
-        die(f"包目录不存在：{pkg_dir}")
+    pkgs = sorted(PACKAGES) if args.all else list(dict.fromkeys(args.packages))
+    if not pkgs:
+        die("给个包名：db / ssh / feishu，或 --all")
 
-    old = read_json(os.path.join(pkg_dir, "package.json"))["version"]
-    log_path = args.log or f"/tmp/{pkg}-release-{old}.log"
-    P.open_log(log_path)
-    json_path = args.progress_json or f"/tmp/{pkg}-release-{old}.ndjson"
-    P.open_json(json_path)
+    run_id = time.strftime("%Y%m%d-%H%M%S")
+    log_path = args.log or f"/tmp/pi-release-{run_id}-{'-'.join(pkgs)}.log"
+    json_path = args.progress_json or f"/tmp/pi-release-{run_id}-{'-'.join(pkgs)}.ndjson"
+    if args.dry_run:
+        P.info(f"[dry-run] 进度日志将写入 {log_path}")
+        P.info(f"[dry-run] 结构化进度将写入 {json_path}")
+    else:
+        P.open_log(log_path)
+        P.open_json(json_path)
 
-    P.phase(5, f"发布 {name}（当前 {old}）")
-    P.info(f"进度日志：{log_path}（另开终端 `tail -f` 可跟）")
-    P.info(f"结构化进度：{json_path}（`scripts/release-card.py {json_path}` 渲染成卡片）")
+    P.phase(0, f"发布 {len(pkgs)} 个包：{'、'.join(pkgs)}")
+    P.info(f"发起会话：{SESSION_ID[:8] + '…' if SESSION_ID else '（非 pi 会话，进度面板不显示）'}")
+    if not args.dry_run:
+        P.info(f"结构化进度：{json_path}（`scripts/release-card.py {json_path}` 渲染成卡片）")
 
     branch = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], REPO).stdout.strip()
     dirty = [l for l in sh(["git", "status", "--porcelain"], REPO).stdout.split("\n") if l.strip()]
     P.info(f"分支 {branch}，未提交改动 {len(dirty)} 项")
-    if dirty and not args.allow_dirty:
-        P.warn("工作区未提交：发布产物就是当前工作区内容（需要的话先 commit）")
 
-    P.phase(8, "版本计算")
-    if args.version:
-        new = args.version
-        if new == old:
-            parse_version(new)  # 重入历史版本不适用三位计数器规则
-            reason = f"指定版本 {new}（重入：package.json 已是该版本）"
-        else:
-            check_version(new)
-            if parse_version(new) < parse_version(old):
-                die(f"目标版本 {new} 小于当前 {old}")
-            reason = f"指定版本 {new}"
-    else:
-        new, reason = next_version(old)
-        check_version(new)
-    P.ok(f"版本 {old} → {new}（{reason}）")
+    P.phase(2, "版本计算")
+    if args.version and len(pkgs) > 1:
+        P.warn("多包时 --version 会应用到每个包（各包当前 patch 必须一致才合理）")
+    targets = plan_targets(pkgs, args.version, args.dry_run)
+    for t in targets:
+        P.info(f"{t.pkg}: {t.old} → {t.new}（{t.reason}）")
 
-    edits = Edits()
+    locks: list[str] = []
     try:
-        P.phase(12, "同步三处文件")
-        set_package_version(pkg_dir, new, edits, args.dry_run)
-        update_changelog(REPO, pkg, new, edits, args.dry_run, args.allow_empty)
-        update_root_readme(REPO, pkg, old, new, edits, args.dry_run)
+        if not args.dry_run:
+            for t in targets:
+                locks.append(acquire_pkg_lock(t.pkg))
 
-        P.phase(14, "类型检查")
-        if args.dry_run:
-            P.info("[dry-run] 跳过 npx tsc")
-        else:
-            tsc = os.path.join(pkg_dir, "tsconfig.typecheck.json")
-            if os.path.exists(tsc):
-                code, _ = run_stream(["npx", "tsc", "-p", "tsconfig.typecheck.json"], pkg_dir, mode="summary", pct_from=14, pct_to=30)
-                if code != 0:
-                    die("typecheck 未通过，发布中止")
-                P.ok("typecheck 通过")
-            P.at(30)
+        done: list[Target] = []
+        for t in targets:
+            release_target(t, args, done)
+            done.append(t)
 
-        P.phase(30, "单测")
-        if args.dry_run:
-            P.info("[dry-run] 跳过 npm test")
-        else:
-            # TAP 报告才有 `1..N` 与 `ok N`，能按完成数算真实百分比（默认 spec 输出没有总条数）
-            code, out = run_stream(
-                ["npm", "test", "--", "--test-reporter=tap"],
-                pkg_dir, mode="summary", pct_from=30, pct_to=54,
-            )
-            P.at(54)  # 单测这段收尾，别停在时间轨算出的中间值上
-            fails = re.search(r"^# fail (\d+)$", out, re.M)
-            if code != 0 or (fails and int(fails.group(1)) > 0):
-                die("单测未通过，发布中止")
-            m = re.search(r"^# tests (\d+)$", out, re.M)
-            tests = int(m.group(1)) if m else 0
-            P.ok(f"单测 {tests} 条通过")
-            if tests:
-                update_readme_test_count(REPO, pkg, tests, edits, args.dry_run)
-
-        if args.dry_run:
-            P.phase(100, "dry-run 结束")
-            P.info("没有改文件、没有发布。去掉 --dry-run 才会真发。")
-            return
-
-        publish(pkg_dir, name, new, args.otp, False)
-        wait_registry(name, new, args.wait, False)
-        installed = None if args.no_install else install_into_pi(name, new, False)
+        if not args.dry_run:
+            install_targets(targets, args)
 
         P.phase(100, "完成")
-        P.line(f"PUBLISHED {name}@{new}", color=C_GREEN + C_BOLD)
-        if installed:
-            P.line(f"INSTALLED {name}@{installed}", color=C_GREEN + C_BOLD)
-        if edits.changed:
-            P.info("改动文件：" + "、".join(os.path.relpath(p, REPO) for p in edits.changed))
+        ok_all = True
+        for t in targets:
+            line = f"{t.pkg:<7} {t.new:<8}"
+            if args.dry_run:
+                line += "（dry-run）"
+            else:
+                line += "✓ published" + (f" · installed {t.installed}" if t.installed else "")
+            P.line(line, color=C_GREEN if ok_all else C_YELLOW)
         P.info(f"总耗时 {elapsed()}；完整进度见 {log_path}")
-        P.info("别忘了 git commit（仓库约定 @other type(scope): 标题 + 编号正文）")
-    except SystemExit:
-        if edits.changed:
-            edits.rollback()
-            P.warn(f"失败：已回滚 {len(edits.changed)} 个文件")
-        raise
+        if not args.dry_run:
+            P.info("新版本要生效：pi TUI 里 /reload，pi-web 点「重新加载会话」")
+            P.info("别忘了 git commit（仓库约定 @other type(scope): 标题 + 编号正文）")
     finally:
+        for lock in locks:
+            release_pkg_lock(lock)
         P.close()
 
 

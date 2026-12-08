@@ -18,13 +18,26 @@
  *   /release-progress <path> 跟踪指定 ndjson
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const WIDGET_KEY = "release-progress";
+// pi-web 会把 key 当作面板标题 / 状态栏前缀显示，太长会被截成 "release-pr…"，所以用中文短标签
+const WIDGET_KEY = "pi插件发布";
+const STATUS_KEY = "pi插件发布";
 const TMP = "/tmp";
+const SELF_PATH = (() => {
+  try {
+    return fileURLToPath(import.meta.url);
+  } catch {
+    return undefined;
+  }
+})();
 const STALE_MS = 15 * 60 * 1000; // 15 分钟前的进度文件不再跟踪
-const CLEAR_AFTER_DONE_MS = 60_000;
+/** 发布结束后多久自动收起面板+状态栏（可用 PI_RELEASE_HIDE_AFTER_MS 覆盖，测试用） */
+const CLEAR_AFTER_DONE_MS = Number(process.env.PI_RELEASE_HIDE_AFTER_MS ?? 15_000);
+/** 已经结束且超过这个时间的旧记录，会话启动时不显示（避免每次开会话都挂一条「完成」） */
+const DONE_HIDE_AFTER_MS = 120_000;
 
 interface Event {
   ts: number;
@@ -34,9 +47,52 @@ interface Event {
   level: "info" | "ok" | "warn" | "fail";
   indent: number;
   msg: string;
+  /** 发起发布的 pi 会话 id（release.py 从 PI_SESSION_ID 写入） */
+  session?: string;
+  /** 多包发布时的包名（db/ssh/feishu） */
+  pkg?: string;
 }
 
-/** 最近更新过的进度文件（release.py 写 /tmp/<pkg>-release-<ver>.ndjson） */
+export interface ProgressFile {
+  path: string;
+  mtime: number;
+}
+
+/** 所有候选进度文件（新的 run 命名 `pi-release-<ts>-<pkgs>.ndjson`，老的 `<pkg>-release-<ver>.ndjson` 都认） */
+export function listProgressFiles(dir = TMP, now = Date.now()): ProgressFile[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const out: ProgressFile[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".ndjson") || !name.includes("-release-")) continue;
+    const path = join(dir, name);
+    try {
+      const st = statSync(path);
+      if (!st.isFile() || now - st.mtimeMs > STALE_MS) continue;
+      out.push({ path, mtime: st.mtimeMs });
+    } catch {}
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+
+/** 这份进度属于哪个会话（只读首行，够用且便宜） */
+export function sessionOfFile(path: string): { has: boolean; id?: string } {
+  try {
+    const first = readFileSync(path, "utf8").split("\n").find((l) => l.trim());
+    if (!first) return { has: false };
+    const e = JSON.parse(first) as Event;
+    if (e.session === undefined) return { has: false };
+    return { has: true, id: e.session || undefined };
+  } catch {
+    return { has: false };
+  }
+}
+
+/** 最近更新过的进度文件（兼容老接口；不看会话） */
 export function findProgressFile(dir = TMP, now = Date.now()): string | undefined {
   let best: { path: string; mtime: number } | undefined;
   let names: string[];
@@ -57,6 +113,17 @@ export function findProgressFile(dir = TMP, now = Date.now()): string | undefine
     }
   }
   return best?.path;
+}
+
+/**
+ * 这份进度的发起会话。
+ * - `has=false`：老格式（没有 session 字段）→ 无从判断，照常显示
+ * - `has=true, id=""`：发布是从普通终端跑的（没有 PI_SESSION_ID）→ 哪个会话都不显示
+ * - `has=true, id="…"`：只有这个会话显示
+ */
+export function ownerSession(events: Event[]): { has: boolean; id?: string } {
+  for (const e of events) if (e.session !== undefined) return { has: true, id: e.session || undefined };
+  return { has: false };
 }
 
 export function readEvents(path: string): Event[] {
@@ -103,7 +170,11 @@ function trunc(s: string, width: number): string {
 
 /** 阶段名归一化成短标签：`更新本机 pi 插件 → @nsyan/feishu@0.1.100` → `pi 插件` */
 function shortPhase(name: string): string {
-  const n = name.replace(/（.*?）$/, "").replace(/@nsyan\/[\w-]+@?[\d.]*/g, "").trim();
+  const n = name
+    .replace(/^([a-z]+):\s*/i, "")           // 去掉多包写法里的 "feishu: " 前缀
+    .replace(/（.*?）$/, "")
+    .replace(/@nsyan\/[\w-]+@?[\d.]*/g, "")
+    .trim();
   const map: [RegExp, string][] = [
     [/^发布/, "发布"],
     [/^版本/, "版本"],
@@ -125,6 +196,7 @@ interface Phase {
   pct: number;
   level: "pending" | "ok" | "warn" | "fail";
   detail: string;
+  pkg?: string;
 }
 
 /** 把事件流折叠成「阶段 → 状态 + 明细」（同一阶段取最后一条关键明细） */
@@ -134,7 +206,7 @@ export function foldPhases(events: Event[]): Phase[] {
     const msg = e.msg ?? "";
     if (e.indent === 0 && msg.startsWith("▸")) {
       const name = msg.replace(/^▸\s*/, "");
-      phases.push({ name, label: shortPhase(name), pct: e.pct, level: "pending", detail: "" });
+      phases.push({ name, label: shortPhase(name), pct: e.pct, level: "pending", detail: "", pkg: e.pkg });
       continue;
     }
     const cur = phases[phases.length - 1];
@@ -149,6 +221,12 @@ export function foldPhases(events: Event[]): Phase[] {
     }
   }
   return phases;
+}
+
+function statusOf(events: Event[]): string {
+  const failed = events.some((e) => e.level === "fail");
+  if (failed) return "失败";
+  return events[events.length - 1]?.pct >= 100 ? "完成" : "发布中";
 }
 
 function icon(level: string): string {
@@ -177,8 +255,28 @@ export function renderWidget(events: Event[], title: string, barWidth = 22): str
   const line2 = done
     ? `✓ 完成 · PUBLISHED ${title.split(" ").slice(-1)[0]}`
     : trunc(`${icon(failed ? "fail" : cur?.level ?? "pending")} ${cur?.label ?? ""}${cur?.detail ? ` — ${cur.detail}` : ""}`, 100);
-  const trailPhases = phases.slice(1).filter((p) => p.label !== "完成");
-  const line3 = trunc(trailPhases.map((p) => `${icon(p.level)}${p.label}`).join("  "), 100);
+  const pkgs = [...new Set(events.map((e) => e.pkg).filter(Boolean))] as string[];
+  let line3: string;
+  if (pkgs.length > 1) {
+    // 多包发布：每个包一个状态块，比「阶段串」更有用
+    line3 = trunc(
+      pkgs
+        .map((pkg) => {
+          const evs = events.filter((e) => e.pkg === pkg);
+          const lastOfPkg = evs[evs.length - 1];
+          const bad = evs.some((e) => e.level === "fail");
+          const donePkg = lastOfPkg && (lastOfPkg.msg ?? "").includes("published") || (lastOfPkg?.pct ?? 0) >= 100;
+          const mark = bad ? "✗" : donePkg ? "✓" : "▸";
+          const pct = pkgs.length ? Math.round(((lastOfPkg?.pct ?? 0) - 0) ) : 0;
+          return `${mark}${pkg}${donePkg || bad ? "" : ` ${pct}%`}`;
+        })
+        .join("  "),
+      100,
+    );
+  } else {
+    const trailPhases = phases.slice(1).filter((p) => p.label !== "完成");
+    line3 = trunc(trailPhases.map((p) => `${icon(p.level)}${p.label}`).join("  "), 100);
+  }
   return [line1, line2, line3];
 }
 
@@ -200,9 +298,12 @@ export function renderCard(events: Event[], title: string, width = 72): string {
   const head = `─ 发布 ${title} `;
   const top = "┌" + head + "─".repeat(Math.max(0, width - 2 - visWidth(head) - 7)) + ` ${String(last.pct).padStart(3)}% ─┐`;
   const tail = ` 用时 ${last.elapsed} `;
-  const rows = foldPhases(events).map(
-    (p) => `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${padTo(p.label, 8)} ${p.detail || p.name}`,
-  );
+  const multiPkg = new Set(events.map((e) => e.pkg).filter(Boolean)).size > 1;
+  const rows = foldPhases(events).map((p) => {
+    const label = multiPkg && p.pkg ? `${p.pkg}:${p.label || p.name}` : p.label || p.name;
+    const detail = p.detail && p.detail !== label ? p.detail : p.name !== label ? p.name : "";
+    return `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${padTo(label, 8)} ${detail}`.trimEnd();
+  });
   return [
     top,
     line(`${bar}  ${status}`),
@@ -212,9 +313,26 @@ export function renderCard(events: Event[], title: string, width = 72): string {
   ].join("\n");
 }
 
+/** `pi-release-20261208-1926-db-ssh-feishu.ndjson` → `db+ssh+feishu`；老的 `<pkg>-release-<ver>` → `<pkg> <ver>` */
+function titleOf(path: string): string {
+  const name = path.split("/").pop()!.replace(/\.ndjson$/, "");
+  const many = /^pi-release-\d{8}-\d{3,6}-(.+)$/.exec(name);
+  if (many) return many[1].split("-").join("+");
+  return name.replace(/^(.+)-release-(.+)$/, "$1 $2");
+}
+
+function P_notice(msg: string): void {
+  try {
+    process.stderr.write(`[release-widget] ${msg}\n`);
+  } catch {}
+}
+
 export default function piReleaseWidget(pi: ExtensionAPI): void {
   let timer: ReturnType<typeof setInterval> | undefined;
   let tracked: string | undefined;
+  let mode: "idle" | "active" = "idle";
+  let mySessionId: string | undefined;
+  let explicitPath = false;   // 用户用 env / 命令显式指定文件时不按会话过滤
   let clearedAt: number | undefined;
   let ctxRef: any;
 
@@ -225,23 +343,81 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
 
   const clear = () => {
     stop();
+    mode = "idle";
+    clearedAt = undefined;
     try {
+      // 两个通道都要清：pi-web 里 widget 面板和状态栏是两条独立显示
       ctxRef?.ui?.setWidget?.(WIDGET_KEY, undefined);
+      ctxRef?.ui?.setStatus?.(STATUS_KEY, undefined);
     } catch {}
   };
 
   const tick = () => {
     if (!ctxRef) return;
-    const path = tracked ?? process.env.PI_RELEASE_PROGRESS ?? findProgressFile();
+    const pinned = process.env.PI_RELEASE_PROGRESS;
+    let path = pinned;
     if (!path) {
-      if (tracked || timer) clear();
+      // 多会话并发时，各发各的包：只挑「本会话发起」的那份，且取其中最新的
+      const files = listProgressFiles();
+      const mine = files.find((f) => {
+        const owner = sessionOfFile(f.path);
+        if (!owner.has) return true;              // 老格式：无从判断，兼容显示
+        return Boolean(owner.id) && owner.id === mySessionId;
+      });
+      path = mine?.path;
+    }
+    if (!path) {
+      // ⚠ 这里只清面板，**不能停定时器**：会话启动时往往还没开始发布，
+      // 停了就再也不会发现之后出现的进度文件（widget 永远不显示）。
       tracked = undefined;
+      if (mode !== "idle") {
+        mode = "idle";
+        try {
+          ctxRef.ui?.setWidget?.(WIDGET_KEY, undefined);
+          ctxRef.ui?.setStatus?.(STATUS_KEY, undefined);
+        } catch {}
+      }
       return;
     }
-    tracked = path;
+    if (tracked !== path) {
+      if (tracked) P_notice(`进度文件切换到 ${path.split("/").pop()}`);
+      tracked = path;
+    }
     const events = readEvents(path);
     if (events.length === 0) return;
-    const title = path.split("/").pop()!.replace(/^(.+)-release-(.+)\.ndjson$/, "$1 $2");
+
+    // 只给「发起发布的那个会话」显示：全局扩展在每个会话都会 tick，
+    // 不筛的话所有会话底部都会挂一条进度（用户实际遇到过）。
+    const owner = ownerSession(events);
+    const notMine = owner.has && (!owner.id || (mySessionId && owner.id !== mySessionId));
+    if (notMine && !explicitPath) {
+      if (mode !== "idle") {
+        mode = "idle";
+        try {
+          ctxRef?.ui?.setWidget?.(WIDGET_KEY, undefined);
+          ctxRef?.ui?.setStatus?.(STATUS_KEY, undefined);
+        } catch {}
+      }
+      tracked = undefined;
+      if (!warnedForeign) {
+        warnedForeign = true;
+        P_notice(`该进度属于会话 ${owner.id ?? "(终端)"}，本会话不显示（想看可 /release-progress <path>）`);
+      }
+      return;
+    }
+    const last0 = events[events.length - 1];
+    const ended = last0.pct >= 100 || events.some((e) => e.level === "fail");
+    if (ended && !pinned) {
+      // 会话启动时遇到「早就发完」的旧记录就别挂面板；同一次发布里仍留 CLEAR_AFTER_DONE_MS 给人看
+      let age = Number.POSITIVE_INFINITY;
+      try {
+        age = Date.now() - statSync(path).mtimeMs;
+      } catch {}
+      if (mode === "idle" && age > DONE_HIDE_AFTER_MS) {
+        return;
+      }
+    }
+    const title = titleOf(path);
     const lines = renderWidget(events, title);
     if (!lines) return;
     const last = events[events.length - 1];
@@ -257,9 +433,15 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
     }
     try {
       ctxRef.ui?.setWidget?.(WIDGET_KEY, lines, { placement: "aboveEditor" });
+      // 双通道：widget 在 pi-web 里可能默认折叠，状态栏这行保证至少能看到百分比如
+      const st = statusOf(events);
+      const phaseLabel = shortPhase(last.phase ?? "");
+      const text = `${last.pct}% ${st}${phaseLabel && phaseLabel !== st ? ` · ${phaseLabel}` : ""}`;
+      ctxRef.ui?.setStatus?.(STATUS_KEY, text.slice(0, 80));
     } catch {
-      // 宿主没有 widget 能力（如 --print）：静默跳过
+      // 宿主没有 widget/status 能力（如 --print）：静默跳过
     }
+    mode = "active";
     // 跟踪到文件后提到 1s 刷新；空闲时降回 5s，别每秒扫 /tmp
     const want = 1000;
     if (intervalMs !== want) restartTimer(want);
@@ -273,8 +455,27 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
     timer.unref?.();
   };
 
+  const selfMtime = (() => {
+    try {
+      return SELF_PATH ? statSync(SELF_PATH).mtimeMs : 0;
+    } catch {
+      return 0;
+    }
+  })();
+  let warnedStale = false;
+  let warnedForeign = false;
+
   pi.on("session_start", async (_event, ctx: any) => {
+    // 扩展文件被改过（我在开发它）：提醒一次，让用户自己决定要不要 reload
+    try {
+      if (SELF_PATH && selfMtime && statSync(SELF_PATH).mtimeMs > selfMtime + 1 && !warnedStale) {
+        warnedStale = true;
+        ctx?.ui?.notify?.("发布面板代码已更新：运行 /release-progress reload（或手动 /reload）生效", "info");
+      }
+    } catch {}
     ctxRef = ctx;
+    mySessionId = ctx?.sessionManager?.getSessionId?.();
+    explicitPath = Boolean(process.env.PI_RELEASE_PROGRESS);
     stop();
     // 只在有 UI 的宿主里挂面板（TUI / pi-web 都算；print/json 模式没有 ui）
     if (!ctx?.ui?.setWidget) return;
@@ -288,11 +489,20 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("release-progress", {
-    description: "发布进度：把当前进度贴成卡片；off 关闭面板；<path> 指定 ndjson",
+    description: "发布进度：贴卡片 / off 关闭面板 / reload 重载扩展 / <path> 指定 ndjson",
     handler: async (args: string, ctx: any) => {
       const arg = (args ?? "").trim();
+      if (arg === "reload") {
+        // /reload 只有命令上下文能做（pi 的 CLI 没有 reload 子命令，shell 触发不了）
+        const reload = (ctx as any)?.reload ?? (ctx as any)?.actions?.reload;
+        if (typeof reload !== "function") return void ctx.ui.notify("当前宿主不支持在命令里 reload，请手动 /reload", "warning");
+        clear();
+        await reload.call(ctx);
+        return;
+      }
       if (arg === "off") {
         tracked = undefined;
+        explicitPath = false;
         clear();
         ctx.ui.notify("已关闭发布进度面板", "info");
         return;
@@ -301,6 +511,8 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
         if (!existsSync(arg)) return void ctx.ui.notify(`文件不存在：${arg}`, "error");
         tracked = arg;
         ctxRef = ctx;
+        mySessionId = ctx?.sessionManager?.getSessionId?.() ?? mySessionId;
+        explicitPath = true;   // 手动指定 = 明确要看，跳过会话过滤
         tick();
         return void ctx.ui.notify(`开始跟踪：${arg}`, "info");
       }
