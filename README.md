@@ -13,9 +13,10 @@
 | 包 | 版本 | 描述 | 文档 |
 |------|------|------|------|
 | [db](./packages/db) | [![npm](https://img.shields.io/npm/v/@nsyan/db?color=cb3837)](https://www.npmjs.com/package/@nsyan/db) | AI 接入数据库 —— 方言化架构，支持 PostgreSQL/MySQL/Oracle/达梦/Redis/Elasticsearch/MongoDB/Neo4j/Hive/Spark 十种数据库，提供查询/表结构/扫描建连工具 | [README](./packages/db/README.md) · [使用手册](./packages/db/docs/USAGE.md) · [CHANGELOG](./CHANGELOG.md) |
+| [feishu](./packages/feishu) | [![npm](https://img.shields.io/npm/v/@nsyan/feishu?color=cb3837)](https://www.npmjs.com/package/@nsyan/feishu) | 在飞书里驱动 Pi —— `/feishu` 向导完成绑定（终端画二维码 + 超链接 + 自动开浏览器），单聊对话、CardKit 流式卡片、只读回放、分叉、会话所有权仲裁 | [README](./packages/feishu/README.md) · [设计文档](./docs/research/2026-12-04-pi-feishu-plugin-design.md) |
 | [ssh](./packages/ssh) | [![npm](https://img.shields.io/npm/v/@nsyan/ssh?color=cb3837)](https://www.npmjs.com/package/@nsyan/ssh) | AI 远程运维 —— SSH/SFTP/FTP：13 个 ssh_* 工具 + `/ssh` 管理面板，危险命令分级确认、JSONL 审计、known_hosts 校验、release+软链部署与自动回滚 | [README](./packages/ssh/README.md) · [设计文档](./docs/superpowers/specs/2026-11-18-ssh-plugin-design.md) · [回归手册](./docs/superpowers/reports/ssh-regression-checklist.md) · [CHANGELOG](./CHANGELOG.md) |
 
-两个包的 README 结构一致：安装 → 快速开始 → 工具清单 → 命令 → 安全模型 → 故障排查 → 开发。
+三个包的 README 结构一致：安装 → 绑定/快速开始 → 工具清单 → 命令 → 安全模型 → 故障排查 → 开发。
 
 > 装到 `0.0.0-stage` 是镜像上的占位空壳（无 `index.ts`，工具不注册）：`curl -X PUT https://registry.npmmirror.com/-/package/@nsyan/ssh/syncs` 后 `pi update npm:@nsyan/ssh`。详见 [packages/ssh/README.md](./packages/ssh/README.md#-故障排查)。
 
@@ -25,6 +26,7 @@
 
 ```bash
 pi install npm:@nsyan/db     # db —— AI 数据库接入
+pi install npm:@nsyan/feishu # feishu —— 在飞书里驱动 Pi（装完在会话里敲 /feishu 走绑定向导）
 pi install npm:@nsyan/ssh    # ssh —— AI 远程运维（SSH/SFTP/FTP）
 ```
 
@@ -32,6 +34,7 @@ pi install npm:@nsyan/ssh    # ssh —— AI 远程运维（SSH/SFTP/FTP）
 
 ```bash
 pi install ./packages/db
+pi install ./packages/feishu
 pi install ./packages/ssh
 ```
 
@@ -43,6 +46,10 @@ pi-plugins/
 │   ├── db/            # 数据库接入插件
 │   │   ├── src/{core,dialects,ui}/
 │   │   ├── docs/USAGE.md
+│   │   └── test/
+│   ├── feishu/        # 飞书桥接插件
+│   │   ├── src/{core,setup,ui,cards,feishu,pi}/
+│   │   ├── bin/pi-feishu.mjs
 │   │   └── test/
 │   └── ssh/           # 远程运维插件
 │       ├── src/{core,transports,ui,scan}/
@@ -63,13 +70,15 @@ pnpm test                                 # 运行全部包的测试
 
 # 单包
 pnpm --filter @nsyan/db  test             # 255 项
+pnpm --filter @nsyan/feishu test          # 156 项
 pnpm --filter @nsyan/ssh test             # 264 项
 pnpm --filter @nsyan/db  typecheck
+pnpm --filter @nsyan/feishu typecheck
 pnpm --filter @nsyan/ssh typecheck
 ```
 
 > `pnpm` workspace 管理；单测用 `tsx --test` + `node:test`，无构建产物（TypeScript 由 pi/tsx 直接加载）。
-> 两个包的 README 都有独立的「开发」与「故障排查」章节，含真机回归要求。
+> 三个包的 README 都有独立的「开发」与「故障排查」章节，含真机回归要求。
 
 ## 🤝 贡献
 

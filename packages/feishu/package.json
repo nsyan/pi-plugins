@@ -27,6 +27,9 @@
   },
   "type": "module",
   "main": "index.ts",
+  "bin": {
+    "pi-feishu": "./bin/pi-feishu.mjs"
+  },
   "pi": {
     "extensions": [
       "./index.ts"
@@ -36,6 +39,7 @@
     "index.ts",
     "src/",
     "bin/",
+    "scripts/",
     "README.md",
     "LICENSE"
   ],
@@ -46,14 +50,19 @@
     "spike:ws": "node scripts/spike-ws.mjs",
     "grant-scopes": "node scripts/grant-scopes.mjs"
   },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@larksuiteoapi/node-sdk": "1.77.0"
+    "@larksuiteoapi/node-sdk": "1.77.0",
+    "qrcode-generator": "^2.0.4",
+    "tsx": "^4.23.13"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@types/node": "^22.20.2",
-    "qrcode-terminal": "^0.12.0",
-    "tsx": "^4.23.13",
     "typescript": "^7.0.2"
   }
 }

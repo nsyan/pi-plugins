@@ -1,17 +1,24 @@
 #!/usr/bin/env node
 /**
- * pi-feishu daemon CLI（设计 §7.3）：setup / start / stop / status / logs / doctor / register-app / grant-scopes
+ * pi-feishu daemon CLI（设计 §7.3）。
+ *
+ * 主路径是「在 pi 会话里敲 /feishu 走向导」；本 CLI 是等价的终端后门（服务器、
+ * 不想开 pi、CI 里自动部署都用它）。两条路读写同一份文件，可以交替使用。
+ *
+ * 命令：setup / bind / start / stop / restart / status / logs / doctor / register-app / grant-scopes
+ * - setup：录凭据（App ID/Secret，0600）→ 起 daemon → 打印 6 位绑定码
+ * - bind：只重发绑定码（已配置过、码过期时用）
  * - start：前台运行（launchd/systemd 托管时用它）；--detach 后台
- * - setup：凭据录入（App ID/Secret，0600）+ 打印一次性 6 位绑定码（provisioning）
- * - doctor：检查凭据可连、WS 可建、config 合法、索引可扫、pi 包同版
+ * - doctor：凭据可连、配置合法、索引可扫、pi 包同版、tsx 可加载
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const here = dirname(new URL(import.meta.url).pathname);
+const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(here, "..");
 const require = createRequire(import.meta.url);
 const cfgDir = join(homedir(), ".pi", "agent", "feishu");
@@ -24,7 +31,11 @@ const [cmd, ...rest] = process.argv.slice(2);
 const flag = (n) => (rest.includes(n) ? rest[rest.indexOf(n) + 1] : undefined);
 
 function readJSON(p, dflt) {
-  try { return JSON.parse(readFileSync(p, "utf8")); } catch { return dflt; }
+  try {
+    return JSON.parse(readFileSync(p, "utf8"));
+  } catch {
+    return dflt;
+  }
 }
 function write0600(p, obj) {
   mkdirSync(dirname(p), { recursive: true });
@@ -35,28 +46,62 @@ function write0600(p, obj) {
   chmodSync(p, 0o600);
 }
 
+/**
+ * 跑 TypeScript 源码：优先 tsx（dependencies 里），退回 jiti（pi 自带）。
+ * 两者都没有时给出可执行的修复命令，而不是抛一个 ERR_MODULE_NOT_FOUND。
+ */
+async function tsRunner() {
+  try {
+    require.resolve("tsx");
+    return { kind: "tsx", args: ["--import", "tsx"] };
+  } catch {}
+  try {
+    // pi 自带的 jiti（~/.pi/agent/npm/node_modules/jiti）
+    const jiti = require.resolve("jiti/register", { paths: [join(homedir(), ".pi", "agent", "npm", "node_modules")] });
+    return { kind: "jiti", args: ["--import", `file://${jiti}`] };
+  } catch {}
+  return undefined;
+}
+
 async function main() {
   switch (cmd) {
-    case "setup": return setup();
-    case "start": return start(rest.includes("--detach"));
-    case "stop": return stop();
-    case "status": return status();
-    case "restart": await stop(true); return start(true);
-    case "logs": return logs(flag("-n") ?? "80");
-    case "doctor": return doctor();
-    case "register-app": return runScript("register-app.mjs");
-    case "grant-scopes": return runScript("grant-scopes.mjs");
+    case "setup":
+      return setup();
+    case "bind":
+      return bindOnly();
+    case "start":
+      return start(rest.includes("--detach"));
+    case "stop":
+      return stop();
+    case "restart":
+      await stop(true);
+      return start(true);
+    case "status":
+      return status();
+    case "logs":
+      return logs(flag("-n") ?? "80");
+    case "doctor":
+      return doctor();
+    case "register-app":
+      return runScript("register-app.mjs");
+    case "grant-scopes":
+      return runScript("grant-scopes.mjs");
     default:
       console.log(`pi-feishu — 在飞书里驱动 Pi 的 daemon
 
+主路径：在 pi 会话里运行 /feishu，走图形化向导（会画二维码、开浏览器）。
+本 CLI 是等价的终端后门。
+
 用法：
-  pi-feishu setup            录入 App ID/Secret（或沿用 register-app 产物）并打印 6 位绑定码
+  pi-feishu setup            录 App ID/Secret → 起 daemon → 打印 6 位绑定码
+  pi-feishu bind             只重发绑定码（码过期时用）
   pi-feishu start [--detach] 启动 daemon（默认前台；--detach 写 daemon.pid 后台）
   pi-feishu stop             停止后台 daemon
-  pi-feishu status           状态：凭据/配置/daemon 进程/索引规模
+  pi-feishu restart          重启
+  pi-feishu status           状态：凭据/配置/daemon 进程/绑定码剩余时间
   pi-feishu logs [-n 行数]   查看日志
-  pi-feishu doctor           自检：凭据可连、WS 可建、配置合法、pi 包同版、索引可扫
-  pi-feishu register-app     扫码创建飞书应用（P2 #20 提前用）
+  pi-feishu doctor           自检：凭据可连、配置合法、pi 包同版、tsx 可加载
+  pi-feishu register-app     扫码创建飞书应用
   pi-feishu grant-scopes     为已建应用增量授权
 
 配置目录：${cfgDir}`);
@@ -76,22 +121,59 @@ async function setup() {
   write0600(credsPath, creds);
 
   const cfg = readJSON(configPath, {});
-  cfg.defaultCwd = cfg.defaultCwd ?? (await ask(`默认项目目录（回车 = ${process.cwd()}）: `)) ?? process.cwd();
-  if (!cfg.defaultCwd) cfg.defaultCwd = process.cwd();
+  if (!cfg.defaultCwd) {
+    const answer = await ask(`默认项目目录（回车 = ${process.cwd()}）: `);
+    cfg.defaultCwd = answer || process.cwd();
+  }
   write0600(configPath, cfg);
 
-  if (cfg.ownerOpenId) {
-    console.log(`owner 已绑定：${cfg.ownerOpenId}。如需重新绑定，删除 config.json 里的 ownerOpenId 再跑 setup。`);
-  } else {
-    // 生成一次性 6 位绑定码（10 分钟；按 open_id 错 5 次 / 全局 20 次作废——config.bindCode 可调）
-    const { BindState } = await import("../src/core/policy.ts");
-    const bind = new BindState({ ttlMinutes: 10, maxAttemptsPerUser: 5, maxAttemptsGlobal: 20 });
-    const { code, expiresAt } = bind.issue();
-    const statePath = join(cfgDir, "bind-code.json");
-    write0600(statePath, { code, expiresAt, failsByUser: {}, totalFails: 0 });
-    console.log(`\n  绑定码：${code}     （${new Date(expiresAt).toLocaleTimeString()} 过期；在飞书里把它发给 Pi 机器人即可成为 owner）\n`);
+  if (!cfg.ownerOpenId) {
+    // 先生成码再起 daemon：daemon 启动时读 bind-code.json 才有得校验
+    printBindCode(cfg);
+    console.log("下一步：pi-feishu start --detach   然后把上面的 6 位码发给机器人\n");
+    return;
   }
-  console.log("下一步：pi-feishu doctor && pi-feishu start");
+  console.log(`owner 已绑定：${cfg.ownerOpenId}`);
+  if (!isRunning()) {
+    console.log("下一步：pi-feishu start --detach");
+  } else {
+    console.log("daemon 已在运行，无需其他操作。");
+  }
+}
+
+/** 只重发绑定码（不碰凭据与 defaultCwd） */
+async function bindOnly() {
+  const creds = readJSON(credsPath, undefined);
+  if (!creds) throw new Error(`缺凭据：先 pi-feishu setup 或 pi-feishu register-app`);
+  const cfg = readJSON(configPath, {});
+  if (cfg.ownerOpenId) {
+    console.log(`owner 已绑定：${cfg.ownerOpenId}。如需重新绑定，先删除 config.json 里的 ownerOpenId 字段。`);
+    return;
+  }
+  printBindCode(cfg);
+  if (!isRunning()) console.log("⚠️ daemon 未运行：绑定码要先 start 才能生效");
+}
+
+/** 生成并打印 6 位码（写 bind-code.json，与 /feishu 向导共用格式） */
+function printBindCode(cfg) {
+  const ttlMinutes = cfg?.bindCode?.ttlMinutes ?? 10;
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const expiresAt = Date.now() + ttlMinutes * 60_000;
+  write0600(join(cfgDir, "bind-code.json"), { code, expiresAt, failsByUser: {}, totalFails: 0 });
+  const hh = new Date(expiresAt).toLocaleTimeString();
+  console.log(`\n  绑定码：${code.slice(0, 3)} ${code.slice(3)}     （${hh} 过期）`);
+  console.log(`  在飞书里私聊机器人，把这 6 位数字发过去，你就成为 owner。\n`);
+}
+
+function isRunning() {
+  const pid = readJSON(pidPath, undefined) ?? (existsSync(pidPath) ? Number(readFileSync(pidPath, "utf8").trim()) : undefined);
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function ask(q) {
@@ -103,11 +185,17 @@ function ask(q) {
 
 async function start(detach) {
   if (!existsSync(credsPath)) throw new Error(`缺凭据：先 pi-feishu setup（或 register-app）`);
+  const runner = await tsRunner();
+  if (!runner) {
+    throw new Error(
+      "找不到 TS 运行时：tsx 与 jiti 都不可用。\n" +
+        "修复：npm i -g tsx   （或 cd " + pkgRoot + " && npm i）",
+    );
+  }
   const entry = join(pkgRoot, "src", "daemon.ts");
-  const args = ["--import", "tsx", entry];
+  const args = [...runner.args, entry];
   if (detach) {
     mkdirSync(cfgDir, { recursive: true });
-    // 日志：daemon 自己双写 stdout + FEISHU_LOG_FILE；这里把 stdout/stderr 也落文件兜底（fatal 栈）
     const out = require("node:fs").openSync(logPath, "a");
     const child = spawn(process.execPath, args, {
       detached: true,
@@ -117,7 +205,7 @@ async function start(detach) {
     });
     writeFileSync(pidPath, `${child.pid}\n`);
     child.unref();
-    console.log(`daemon 已后台启动 pid=${child.pid}（日志 ${logPath}）`);
+    console.log(`daemon 已后台启动 pid=${child.pid}（日志 ${logPath}，运行时 ${runner.kind}）`);
     return;
   }
   const child = spawn(process.execPath, args, { stdio: "inherit", cwd: pkgRoot, env: { ...process.env, FEISHU_LOG_FILE: logPath } });
@@ -125,7 +213,7 @@ async function start(detach) {
 }
 
 async function stop(silent = false) {
-  const pid = readJSON(pidPath, undefined) ?? (existsSync(pidPath) ? Number(readFileSync(pidPath, "utf8").trim()) : undefined);
+  const pid = existsSync(pidPath) ? Number(readFileSync(pidPath, "utf8").trim()) : undefined;
   if (!pid) {
     if (!silent) console.log("没有后台 daemon（无 daemon.pid）");
     return;
@@ -136,22 +224,36 @@ async function stop(silent = false) {
   } catch {
     if (!silent) console.log(`pid=${pid} 已不存在`);
   }
-  try { require("node:fs").unlinkSync(pidPath); } catch {}
+  try {
+    require("node:fs").unlinkSync(pidPath);
+  } catch {}
 }
 
 async function status() {
   const creds = readJSON(credsPath, undefined);
   const cfg = readJSON(configPath, undefined);
   const pid = existsSync(pidPath) ? Number(readFileSync(pidPath, "utf8").trim()) : undefined;
-  let alive = false;
-  if (pid) { try { process.kill(pid, 0); alive = true; } catch {} }
-  console.log(JSON.stringify({
-    app: creds?.appId ?? "(未配置)",
-    owner: cfg?.ownerOpenId ? "已绑定" : "provisioning（未绑定）",
-    defaultCwd: cfg?.defaultCwd ?? "(未配置)",
-    daemon: pid ? (alive ? `运行中 pid=${pid}` : `已停止（残留 pid 文件 ${pid}）`) : "未启动",
-    log: existsSync(logPath) ? logPath : "(无日志)",
-  }, null, 2));
+  const alive = pid ? isRunning() : false;
+  const bind = readJSON(join(cfgDir, "bind-code.json"), undefined);
+  const bindInfo = bind?.expiresAt
+    ? Date.now() > bind.expiresAt
+      ? "已过期（pi-feishu bind 重发）"
+      : `剩余 ${Math.floor((bind.expiresAt - Date.now()) / 1000)}s`
+    : "(无)";
+  console.log(
+    JSON.stringify(
+      {
+        app: creds?.appId ?? "(未配置)",
+        owner: cfg?.ownerOpenId ? "已绑定" : "provisioning（未绑定）",
+        defaultCwd: cfg?.defaultCwd ?? "(未配置)",
+        daemon: pid ? (alive ? `运行中 pid=${pid}` : `已停止（残留 pid 文件 ${pid}）`) : "未启动",
+        bindCode: bindInfo,
+        log: existsSync(logPath) ? logPath : "(无日志)",
+      },
+      null,
+      2,
+    ),
+  );
 }
 
 async function logs(n) {
@@ -162,10 +264,37 @@ async function logs(n) {
 
 async function doctor() {
   const checks = [];
-  const check = async (name, fn) => { try { const v = await fn(); checks.push([name, "✅", v ?? ""]); } catch (e) { checks.push([name, "❌", e?.message ?? String(e)]); } };
-  await check("凭据文件 0600", () => { if (!existsSync(credsPath)) throw new Error("缺 credentials.json，先 setup"); return readJSON(credsPath).appId; });
-  await check("config 合法", async () => { const { loadConfig, validateConfig } = await import("../src/core/config.ts"); const errs = validateConfig(loadConfig(configPath)); if (errs.length) throw new Error(errs.join("；")); return `defaultCwd=${loadConfig(configPath).defaultCwd || "(空)"}`; });
-  await check("pi 包同版", async () => { const { resolvePiPackageJson } = await import("../src/pi/export.ts"); const v = JSON.parse(readFileSync(resolvePiPackageJson(), "utf8")).version; if (v !== "1.8.0") throw new Error(`期望 1.8.0，实际 ${v}`); return v; });
+  const check = async (name, fn) => {
+    try {
+      const v = await fn();
+      checks.push([name, "✅", v ?? ""]);
+    } catch (e) {
+      checks.push([name, "❌", e?.message ?? String(e)]);
+    }
+  };
+  await check("凭据文件 0600", () => {
+    if (!existsSync(credsPath)) throw new Error("缺 credentials.json，先 setup 或 register-app");
+    return readJSON(credsPath).appId;
+  });
+  await check("config 合法", async () => {
+    const { loadConfig, validateConfig } = await import("../src/core/config.ts");
+    const errs = validateConfig(loadConfig(configPath));
+    if (errs.length) throw new Error(errs.join("；"));
+    return `defaultCwd=${loadConfig(configPath).defaultCwd || "(空)"}`;
+  });
+  await check("TS 运行时", async () => {
+    const r = await tsRunner();
+    if (!r) throw new Error("tsx 与 jiti 都不可用：npm i -g tsx");
+    return r.kind;
+  });
+  await check("pi 包同版", async () => {
+    const { resolvePiPackageJson } = await import("../src/pi/export.ts");
+    const v = JSON.parse(readFileSync(resolvePiPackageJson(), "utf8")).version;
+    // 只要求 ≥ 1.8.0（daemon 依赖的 SDK 契约从 1.8.0 起稳定），不再写死等号
+    const [maj, min] = v.split(".").map(Number);
+    if (maj < 1 || (maj === 1 && min < 8)) throw new Error(`需要 ≥1.8.0，实际 ${v}`);
+    return v;
+  });
   await check("凭据可连（bot/info）", async () => {
     const Lark = await import("@larksuiteoapi/node-sdk");
     const c = readJSON(credsPath);
@@ -175,8 +304,16 @@ async function doctor() {
     if (!bot) throw new Error(r?.msg ?? "无返回");
     return `${bot.app_name}（${bot.activate_status === 2 ? "已启用" : "未启用"}）`;
   });
-  await check("会话索引可扫", async () => { const { scanSessions } = await import("../src/core/session-index.ts"); const n = scanSessions(join(homedir(), ".pi", "agent", "sessions")).length; return `${n} 个会话`; });
-  await check("Node ≥ 20", () => { const [a] = process.versions.node.split("."); if (Number(a) < 20) throw new Error(process.versions.node); return process.versions.node; });
+  await check("会话索引可扫", async () => {
+    const { scanSessions } = await import("../src/core/session-index.ts");
+    const n = scanSessions(join(homedir(), ".pi", "agent", "sessions")).length;
+    return `${n} 个会话`;
+  });
+  await check("Node ≥ 20", () => {
+    const [a] = process.versions.node.split(".");
+    if (Number(a) < 20) throw new Error(process.versions.node);
+    return process.versions.node;
+  });
   for (const [n, ok, v] of checks) console.log(`${ok} ${n}${v ? ` — ${v}` : ""}`);
   process.exit(checks.every(([, ok]) => ok === "✅") ? 0 : 1);
 }
@@ -186,4 +323,7 @@ async function runScript(name) {
   await new Promise((r) => child.on("exit", r));
 }
 
-main().catch((e) => { console.error(`❌ ${e?.message ?? e}`); process.exit(1); });
+main().catch((e) => {
+  console.error(`❌ ${e?.message ?? e}`);
+  process.exit(1);
+});

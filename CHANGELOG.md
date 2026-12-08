@@ -4,8 +4,37 @@
 
 ## [Unreleased]
 
-> 以下改动已提交进仓库，但**尚未升版本、也未发布到 npm**（npm 上 db 仍为 `1.3.8`、ssh 仍为 `0.1.7`）。
+> 以下改动已提交进仓库，但**尚未升版本、也未发布到 npm**（npm 上 db 仍为 `1.3.8`、ssh 仍为 `0.1.7`，feishu 尚未发布）。
 > 装的是 npm 版本时用不到这些行为，需等下一次发版。
+
+### Added（packages/feishu）—— 装完即可在 pi 会话里完成绑定
+
+- **`/feishu` 绑定向导**：装完插件后不再需要背命令或另开终端。向导按三段推进（凭据 → daemon → owner），中断后重进自动跳过已完成部分
+- **终端二维码**：`core/qr.ts` 用半块字符（`▀▄█`）把 URL 画成点阵，每字符宽 1 列、高 2 模块，等宽字体下不会错位；已用 `cv2.QRCodeDetector` 实测可解码。取代原先 `qrcode-terminal` 的 ANSI 背景色方案（在 pi 的 TUI 里会被 Markdown/Text 组件的换行处理弄乱）
+- **超链接与自动开浏览器**：`ui/render.ts` 输出 OSC 8 超链接（遵循 `PI_HYPERLINKS`，不支持的终端退化成纯文本 URL）；`setup/browser.ts` 按平台 `open` / `cmd /c start` / `xdg-open` 自动打开确认页，无 GUI 环境（Linux 无 `DISPLAY`）优雅退化
+- **扫码建应用进向导**：`setup/register-app.ts` 把 `scripts/register-app.mjs` 的能力搬进会话，权限/事件/卡片回调清单与脚本版一致；扫码人可一键设为 owner
+- **`pi-feishu bind`**：只重发绑定码（码过期时的常见操作），不再需要重跑整个 `setup`
+- **README**：新增 `packages/feishu/README.md`（安装 → 绑定三步 → 飞书内用法 → 加白 → 冲突仲裁 → CLI → 故障排查 → 安全模型）
+
+### Fixed（packages/feishu）—— 装完跑不起来的四个阻断点
+
+- **`tsx` 在 `devDependencies` 里**：`pi install npm:` 只装 `dependencies`，daemon 用 `node --import tsx src/daemon.ts` 启动时直接 `ERR_MODULE_NOT_FOUND`。已挪进 `dependencies`；`bin` 侧另加了 jiti 回退与可执行的修复提示
+- **缺 `bin` 字段**：`bin/pi-feishu.mjs` 装完不进 PATH。已补 `"bin": { "pi-feishu": "./bin/pi-feishu.mjs" }`
+- **`files` 里的 `README.md` 不存在**：`npm publish` 会报缺文件。已补 README 与 `LICENSE`（`LICENSE` 同样在 `files` 里但目录内没有）
+- **`doctor` 把 pi 版本写死成 `=== 1.8.0`**：用新版 pi 的人一律被判 ❌。改为「≥ 1.8.0」
+
+### Fixed（packages/feishu）—— 绑定链路的两个真实缺陷
+
+- **daemon 只在启动时读一次绑定码**：向导与 CLI 都是「先起服务、再发码」，而 daemon 的 `#loadBindState` 只在 `start()` 里调一次，导致启动后生成的码永远校验不过（报「无进行中的绑定码」）。现在每次校验前从磁盘重读；该契约抽到 `core/bind-code.ts` 并补了回归用例（含反证：沿用旧状态机必然失败）
+- **daemon 忽略传入的配置目录**：`defaultPaths()` 硬编码 `~/.pi/agent/feishu`，向导/测试传自定义目录时 daemon 仍读写默认位置，`status.json` 落不到预期路径。新增 `FEISHU_CONFIG_DIR` 与 `pathsFromConfigDir()`
+- **`status.json` 从未被写入**：`/feishu status` 与向导要的「真在线」证据（`wsReady` / `lastSeenAt` / `ownerBound`）此前无人写。daemon 现在在启动、WS ready、退出、每分钟心跳时原子写
+- **`#handleMessage` 里重复 `saveConfig` 两次**：绑定成功时同一份配置写了两遍。已去重
+
+### Changed（packages/feishu）—— 包元数据对齐 db/ssh
+
+- `@earendil-works/pi-coding-agent` 从 `dependencies` 移到 `peerDependencies: "*"`（宿主提供，实装副本会产生重复运行时模块，pi 会对这种 manifest 报警告），补 `@earendil-works/pi-tui`、`typebox`
+- 新增依赖 `qrcode-generator`（纯 JS 无依赖，只有编码，不含终端渲染）；移除 `qrcode-terminal`
+- **测试**：新增 `qr` / `setup` / `wizard` / `render` / `credentials` / `bind-code` 六个测试文件，测试 80 → 156
 
 ### Fixed（packages/db）—— Redis 切库误判与结果形状
 

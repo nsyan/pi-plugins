@@ -3,29 +3,27 @@
  * 分层：transport(SDK Channel) → inbound(parse) → policy → bindings → sessionHost → cards → outbound。
  * 本文件只做编排与 I/O 边界；所有可测逻辑都在 core/ 与 pi/ 的纯模块里。
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expandPath } from "./core/paths.js";
 import type { LarkChannel, CardActionEvent, NormalizedMessage } from "@larksuiteoapi/node-sdk";
 import { BindingStore } from "./core/bindings.js";
-import { FEISHU_ACK_BUDGET_MS, REPLAY_PAGE_BUDGET_BYTES, STREAM_BODY_BUDGET_BYTES } from "./core/constants.js";
-import { loadConfig, saveConfig, type FeishuConfig } from "./core/config.js";
+import { FEISHU_ACK_BUDGET_MS, REPLAY_PAGE_BUDGET_BYTES, STREAM_BODY_BUDGET_BYTES } from "./core/constants.js";import { loadConfig, saveConfig, type FeishuConfig } from "./core/config.js";
 import { DedupeStore } from "./core/dedupe.js";
 import { DialogManager } from "./core/dialogs.js";
 import { countPages, encodeCursor, decodeCursor, getPage } from "./core/paging.js";
 import { BindState, Policy } from "./core/policy.js";
+import { loadBindState, saveBindState } from "./core/bind-code.js";
 import { buildReplayDoc, type ReplayItem, type ReplayView } from "./core/replay.js";
 import { groupByProject, listByCwd, scanSessions, searchIndex, type IndexEntry } from "./core/session-index.js";
 import { createTransport } from "./feishu/transport.js";
 import { parseInbound, type Command } from "./feishu/inbound.js";
-import { buildCard, buildDialogCard, buildFinalCard, buildStreamCard, HELP_MARKDOWN, type Button } from "./cards/build.js";
+import { buildCard, buildDialogCard, buildFinalCard, buildStreamCard, buildMenuCard, type Button } from "./cards/build.js";
 import { SessionHost } from "./pi/session-host.js";
 import { OwnershipRegistry } from "./pi/ownership.js";
 import { SessionFingerprints } from "./pi/fingerprint.js";
 import { createExtensionUIHost } from "./pi/ui-context.js";
-import { DEFAULT_AGENT_DIR, defaultTrustLookup } from "./pi/sdk.js";
-import { exportSessionToHtml } from "./pi/export.js";
+import { DEFAULT_AGENT_DIR, defaultTrustLookup } from "./pi/sdk.js";import { exportSessionToHtml } from "./pi/export.js";
 
 interface StreamState {
   messageId: string;
@@ -47,6 +45,15 @@ export interface RuntimePaths {
 export function defaultPaths(): RuntimePaths {
   const agentDir = DEFAULT_AGENT_DIR;
   return { configDir: join(agentDir, "feishu"), sessionsDir: join(agentDir, "sessions"), agentDir };
+}
+
+/**
+ * 从配置目录反推运行时路径（daemon 启动时用）：
+ * configDir 可由 FEISHU_CONFIG_DIR 覆盖（向导/测试传临时目录），sessionsDir 与 agentDir 跟随。
+ */
+export function pathsFromConfigDir(configDir: string): RuntimePaths {
+  const agentDir = dirname(dirname(configDir));
+  return { configDir, sessionsDir: join(agentDir, "sessions"), agentDir };
 }
 
 export interface RuntimeDeps {
@@ -154,12 +161,14 @@ export class FeishuRuntime {
 
     const verdict = this.#policy.checkInbound({ senderOpenId: msg.senderId, text: msg.content });
     if (verdict.decision === "verify-bind") {
+      // 绑定码可能在 daemon 启动之后才生成（向导/CLI 都是先起服务再发码），
+      // 所以每次校验前从磁盘重读一次；否则启动后生成的码永远校验不过。
+      this.#policy = new Policy(this.#cfg, this.#loadBindState());
       const r = this.#policy.verifyBindCode({ senderOpenId: msg.senderId, text: msg.content, now: this.#now() });
       this.#saveBindState();
       if (r.ok) {
         this.#cfg = { ...this.#cfg, ownerOpenId: msg.senderId, ownerChatId: msg.chatId };
         this.#ownerChatId = msg.chatId;
-        saveConfig(this.#cfg, join(this.#paths.configDir, "config.json"));
         saveConfig(this.#cfg, join(this.#paths.configDir, "config.json"));
         this.#policy = new Policy(this.#cfg);
         this.#rebuildIndex();
@@ -189,6 +198,11 @@ export class FeishuRuntime {
       return;
     }
 
+    // 「菜单 / menu / 帮助」：唤出按钮菜单（不打斜杠）
+    if (/^(菜单|menu|帮助)$/i.test(msg.content.trim())) {
+      await this.#channel.send(msg.chatId, { card: buildMenuCard() }, { replyTo: msg.messageId });
+      return;
+    }
     const parsed = parseInbound(msg.content);
     if (parsed.kind === "command") await this.#runCommand(msg, parsed.command);
     else await this.#prompt(msg, parsed.text);
@@ -201,7 +215,7 @@ export class FeishuRuntime {
     const reply = (input: any) => this.#channel.send(chatId, input, { replyTo: msg.messageId });
     switch (cmd.name) {
       case "help":
-        return void (await reply({ card: buildCard({ title: "Pi 命令", markdown: HELP_MARKDOWN }) }));
+        return void (await reply({ card: buildMenuCard() }));
       case "new": {
         const cwd = cmd.path ? expandPath(cmd.path, this.#cfg.defaultCwd) : this.#cfg.defaultCwd;
         if (!cwd || !existsSync(cwd)) return void (await reply({ text: `❌ 目录不存在：${cwd ?? "(未配置 defaultCwd，请 /new <路径>)"}` }));
@@ -375,6 +389,26 @@ export class FeishuRuntime {
     if (!this.#policy.checkCardCallback(op)) return;
     const chatId = evt.chatId;
     switch (a) {
+      case "cmd": {
+        // /help 卡上的命令按钮
+        const name = String(value.name ?? "");
+        if (name === "name" || name === "steer") {
+          // 带参命令 → input 对话框（owner 直接回复文本即作答）
+          const { promise } = this.#dialogs.open({
+            kind: "input",
+            title: name === "name" ? "给当前会话命名" : "插话内容（作为一条消息发给 Pi）",
+            ownerOpenId: op,
+          });
+          const v = await promise;
+          if (typeof v === "string" && v.trim()) {
+            const cmd: Command = name === "name" ? { name: "name", value: v.trim() } : { name: "steer", text: v.trim() };
+            await this.#runCommand({ chatId, messageId: evt.messageId, senderId: op, content: "", chatType: "p2p" } as NormalizedMessage, cmd);
+          }
+          return;
+        }
+        await this.#runCommand({ chatId, messageId: evt.messageId, senderId: op, content: "/" + name, chatType: "p2p" } as NormalizedMessage, { name } as Command);
+        return;
+      }
       case "stop": {
         const st = this.#activeStreams.get(chatId);
         if (st) {
@@ -389,7 +423,7 @@ export class FeishuRuntime {
         return;
       }
       case "help":
-        await this.#channel.send(chatId, { card: buildCard({ title: "Pi 命令", markdown: HELP_MARKDOWN }) });
+        await this.#channel.send(chatId, { card: buildMenuCard() });
         return;
       case "model":
         await this.#showModelCardTo(chatId);
@@ -441,20 +475,23 @@ export class FeishuRuntime {
     const slice = hits.slice(page * pageSize, page * pageSize + pageSize);
     const projects = groupByProject(this.#index);
     const scopeLabel = scope === "all" ? `全部 · ${projects.size} 个项目` : `当前项目 ${cwd?.split("/").pop()} · ${all.length} 个`;
-    const current = this.#bindings.get(chatId)?.sessionPath;
     const rows = slice
       .map((e, i) => `${page * pageSize + i + 1}. **${e.name ?? e.firstMessage.slice(0, 30) ?? "（未命名）"}**${e.path === current ? " · 绑定中" : ""}  \n   ${(e.modified ?? "").slice(5, 10)} · ${e.messageCount} 条${e.branchCount ? ` · ${e.branchCount} 个分支` : ""}${e.compactionCount ? ` · 已压缩 ${e.compactionCount} 次` : ""}`)
       .join("\n\n");
     const pages = Math.max(1, Math.ceil(hits.length / pageSize));
-    const buttons: Button[] = [
-      ...slice.map((e, i) => ({ text: `查看 #${page * pageSize + i + 1}`, action: "browse", args: { sid: e.id, path: e.path } })),
-      ...(page > 0 ? [{ text: "‹ 上一页", action: "resume_page", args: { page: page - 1, kw: kw ?? "", scope: scope ?? "" } }] : []),
-      ...(page < pages - 1 ? [{ text: "下一页 ›", action: "resume_page", args: { page: page + 1, kw: kw ?? "", scope: scope ?? "" } }] : []),
-      ...(scope !== "all" ? [{ text: "全部项目", action: "resume_page", args: { page: 0, scope: "all", kw: kw ?? "" } }] : []),
-    ];
+    const current = this.#bindings.get(chatId)?.sessionPath;
+    const buttons: Button[] = [];
+    for (let i = 0; i < slice.length; i++) {
+      const e = slice[i];
+      buttons.push({ text: `👁 查看第 ${page * pageSize + i + 1} 条`, action: "browse", args: { sid: e.id, path: e.path } });
+      if (e.path !== current) buttons.push({ text: `▶ 绑定第 ${page * pageSize + i + 1} 条`, action: "open", args: { path: e.path }, type: "primary" });
+    }
+    if (page > 0) buttons.push({ text: "‹ 上一页", action: "resume_page", args: { page: page - 1, kw: kw ?? "", scope: scope ?? "" } });
+    if (page < pages - 1) buttons.push({ text: "下一页 ›", action: "resume_page", args: { page: page + 1, kw: kw ?? "", scope: scope ?? "" } });
+    if (scope !== "all") buttons.push({ text: "全部项目", action: "resume_page", args: { page: 0, scope: "all", kw: kw ?? "" } });
     this.#bindings.update(chatId, { lastList: slice.map((e) => e.path) });
     const list = rows || "（无匹配会话）";
-    await this.#channel.send(chatId, { card: buildCard({ title: "恢复会话", subtitle: scopeLabel, markdown: `${kw ? `关键词：${kw} · ` : ""}${hits.length} 个结果\n\n${list}`, buttons: buttons.slice(0, 20), note: "回复 /resume 关键词 搜索名称/首条/项目路径；「继续」= 绑定并接着聊" }) }, replyTo ? { replyTo } : undefined);
+    await this.#channel.send(chatId, { card: buildCard({ title: "恢复会话", subtitle: scopeLabel, markdown: `${kw ? `关键词：${kw} · ` : ""}${hits.length} 个结果\n\n${list}`, buttons: buttons.slice(0, 40), note: "回复 /resume 关键词 搜索名称/首条/项目路径；「继续」= 绑定并接着聊" }) }, replyTo ? { replyTo } : undefined);
   }
 
   async #switch(msg: NormalizedMessage, target: string): Promise<void> {
@@ -654,28 +691,11 @@ export class FeishuRuntime {
 
   /** setup 在终端生成的绑定码（bind-code.json，0600）→ 恢复到 Policy；provisioning 期每次校验后写回计数 */
   #loadBindState(): BindState {
-    try {
-      const raw = JSON.parse(readFileSync(join(this.#paths.configDir, "bind-code.json"), "utf8"));
-      if (raw?.code && raw?.expiresAt) {
-        return BindState.fromJSON({ value: raw.code, expiresAt: raw.expiresAt, failsByUser: Object.entries(raw.failsByUser ?? {}), lockedUsers: [], totalFails: raw.totalFails ?? 0 }, this.#cfg.bindCode, this.#now);
-      }
-    } catch {}
-    return new BindState(this.#cfg.bindCode, this.#now);
+    return loadBindState(this.#paths.configDir, this.#cfg.bindCode, this.#now);
   }
 
   #saveBindState(): void {
-    const st = this.#policy.bindState.toJSON();
-    try {
-      if (!st) {
-        if (existsSync(join(this.#paths.configDir, "bind-code.json"))) unlinkSync(join(this.#paths.configDir, "bind-code.json"));
-        return;
-      }
-      const p = join(this.#paths.configDir, "bind-code.json");
-      const tmp = `${p}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify({ code: st.value, expiresAt: st.expiresAt, failsByUser: Object.fromEntries(st.failsByUser), totalFails: st.totalFails }, null, 2)}\n`, { mode: 0o600 });
-      chmodSync(tmp, 0o600);
-      renameSync(tmp, p);
-    } catch {}
+    saveBindState(this.#paths.configDir, this.#policy.bindState.toJSON());
   }
 
   // ---------------- 索引 ----------------

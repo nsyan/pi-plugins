@@ -1,0 +1,328 @@
+# @nsyan/feishu
+
+> 在飞书里驱动 [pi](https://github.com/earendilofficial/pi) coding agent：单聊对话、只读回放、分叉、流式卡片。
+
+装完插件后，**在 pi 会话里敲 `/feishu` 就能走完整个绑定流程**——向导会画二维码、把链接显示成可点超链接、并自动打开浏览器。不需要背命令，也不需要开另一个终端。
+
+---
+
+## 目录
+
+- [安装](#安装)
+- [绑定（三步，全程在 pi 会话里）](#绑定三步全程在-pi-会话里)
+  - [第 ① 步：飞书应用凭据](#第--步飞书应用凭据)
+  - [第 ② 步：启动常驻服务](#第--步启动常驻服务)
+  - [第 ③ 步：绑定 owner](#第--步绑定-owner)
+- [在飞书里怎么用](#在飞书里怎么用)
+- [加白同事](#加白同事)
+- [终端与飞书的冲突仲裁](#终端与飞书的冲突仲裁)
+- [命令行（无 pi 环境时）](#命令行无-pi-环境时)
+- [配置与状态文件](#配置与状态文件)
+- [故障排查](#故障排查)
+- [安全模型](#安全模型)
+- [开发](#开发)
+
+---
+
+## 安装
+
+```bash
+pi install npm:@nsyan/feishu
+```
+
+前置条件：
+
+| 项 | 要求 |
+|---|---|
+| Node | ≥ 20 |
+| pi | ≥ 1.8.0（daemon 依赖该版本的 SDK 契约） |
+| 飞书 | 一个**你自己**的飞书账号（要扫码建应用，不能共用别人的 App Secret） |
+| 机器 | daemon 与 pi 必须在**同一台机器、同一个用户**下（daemon 要读 `~/.pi/agent/sessions`） |
+
+> ⚠️ 插件装完**不会**自动启动常驻服务。收飞书消息靠一个独立 daemon 进程，由向导的第 ② 步拉起。
+
+---
+
+## 绑定（三步，全程在 pi 会话里）
+
+在任意 pi 会话里：
+
+```
+/feishu
+```
+
+向导会自己判断从哪一步继续——中断了再敲一次即可，已完成的部分会跳过。
+
+```
+/feishu status    只看状态，不进向导
+/feishu start     直接启后台服务
+/feishu stop      停掉
+/feishu logs      看最近日志
+/feishu release   释放本会话的所有权（见「冲突仲裁」）
+```
+
+### 第 ① 步：飞书应用凭据
+
+向导给两个选项：
+
+**A. 扫码创建新应用（推荐）**
+
+选它之后终端会：
+
+1. 画出二维码（半块字符，任何等宽字体都能扫）；
+2. 把确认链接显示成 OSC 8 超链接（终端支持时可点击）；
+3. **自动打开浏览器**到同一个确认页（打不开的环境会退化成「请手动点上面的链接」）。
+
+用飞书 App 扫码（或浏览器里点确认）→ 应用自动创建，权限/事件/卡片回调一次配好：
+
+| 类型 | 内容 |
+|---|---|
+| 应用能力 | 机器人 |
+| 权限（tenant） | `im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:chat:readonly` |
+| 事件 | `im.message.receive_v1` |
+| 卡片回调 | `card.action.trigger` |
+
+扫码人会被问一句「扫码人就是你？设为唯一 owner？」——确认即完成 owner 绑定，可以直接跳到第 ② 步。
+
+**B. 手填已有应用**
+
+自己填 App ID（`cli_` 开头）和 App Secret。Secret 只写进本地 `0600` 文件，不回显、不进对话记录。
+
+已有应用权限不全时，补授权：
+
+```bash
+node <包目录>/scripts/grant-scopes.mjs
+```
+
+### 第 ② 步：启动常驻服务
+
+向导会后台拉起 daemon 并告诉你 pid 与日志路径。
+
+- 没跑起来就绑不了（绑定码要靠它校验），所以这里只能「现在启动」或「稍后再说」。
+- 「稍后再说」会退出向导，下次 `/feishu` 从这一步继续。
+
+### 第 ③ 步：绑定 owner
+
+向导在终端打印一个 **一次性 6 位码**（形如 `384 102`），并在输入框上方常驻显示：
+
+```
+在飞书里私聊机器人，把下面这 6 位数字发给它，你就成为 owner。
+
+        384 102
+
+有效期还剩 9 分 42 秒（过期选「重新生成」）。
+绑定成功前机器人只认这 6 位数字，发别的内容不会响应。
+```
+
+然后：
+
+1. 打开飞书，找到你的机器人（向导里可选「打开机器人会话」，会显示深链二维码 + 可点链接 + 自动开浏览器）；
+2. **只发这 6 个数字**；
+3. 回 pi 会话选「我已在飞书发送，去确认」——向导每 2 秒轮询一次，最多等 3 分钟，绑上就自动继续。
+
+码的限制（`config.json` 的 `bindCode` 可调）：
+
+| 项 | 默认 |
+|---|---|
+| 有效期 | 10 分钟 |
+| 同一 open_id 错几次锁人 | 5 |
+| 全局错几次该码作废 | 20 |
+
+**一次只有一个有效码**，重新生成会作废旧码。
+
+绑定成功后向导显示完成面板：App、owner、默认项目、daemon 状态，以及常用命令清单。
+
+---
+
+## 在飞书里怎么用
+
+**一个飞书单聊 = 一个 Pi 会话**。直接发文字就是对话，回答以流式卡片推进（工具调用单行列在卡片里）。
+
+| 命令 | 作用 |
+|---|---|
+| `/new [路径]` | 新建会话并绑定到这个单聊（不带路径用配置的默认项目） |
+| `/resume [all] [关键词]` | 分页列出历史会话，点击恢复 |
+| `/switch 名称` / `/switch #3` | 切换绑定的会话 |
+| `/name 名称` | 给当前会话命名 |
+| `/model` | 切模型 / 思考强度 |
+| `/browse [chat\|full\|thinking]` | 只读回放；卡片里点「从这里继续」可分叉 |
+| `/stop` | 停止当前生成 |
+| `/forget` | 解除绑定（**不动**会话文件，`/resume` 可再打开） |
+| `/help` | 带按钮的命令卡 |
+
+绑定关系存在 `~/.pi/agent/feishu/bindings.json`，daemon 重启后自动恢复。
+
+**回答太长会被截断**（单卡 28KB 预算），卡上会出现「查看完整回复」按钮跳到回放页。
+
+**危险操作的确认框会推到飞书**：db 写库、ssh 部署这类操作触发 `ctx.ui.confirm` 时，你会收到一张确认卡，**只有 owner 能点**，10 分钟不点按取消处理。
+
+---
+
+## 加白同事
+
+默认只有 owner 能用。想让同事也发消息：
+
+1. 让同事先私聊机器人——会收到一张「未授权」卡，卡上带着他自己的 `open_id`；
+2. 你把这串加进 `~/.pi/agent/feishu/config.json`：
+
+```json
+"allowedOpenIds": ["ou_xxxxxxxxxxxxxxxx"]
+```
+
+3. 重启 daemon 生效：`/feishu stop` 然后 `/feishu start`（daemon 没有配置热重载）。
+
+加白只给「发消息 / 回放」权限。**trust 卡、模型卡、所有确认对话框仍然只响应 owner**。
+
+---
+
+## 终端与飞书的冲突仲裁
+
+同一个会话文件不能两个运行时同时写，所以：
+
+- 终端 pi 正开着某会话时，飞书侧发消息会被拒，卡片提示「请在终端 /exit 或切到别的会话」；
+- 终端退出后，飞书侧**下一条消息自动接管**（不排队、不自动重发）；
+- 终端里敲 `/feishu release` 可手动释放本会话所有权。
+
+非协作式写入（RPC 客户端、其他加载器）靠**指纹比对**兜底：`prompt()` 前发现文件被外部改过，会重新打开并提示你重发，不会静默分叉。
+
+---
+
+## 命令行（无 pi 环境时）
+
+不想开 pi 的场合（服务器、CI、launchd/systemd 托管）用等价的终端命令。它和向导读写同一份文件，可以交替使用。
+
+```bash
+# 装了 npm 包时（bin 已进 PATH）
+pi-feishu setup            # 录凭据 → 打印绑定码
+pi-feishu bind             # 只重发绑定码（码过期时）
+pi-feishu start --detach   # 后台起 daemon
+pi-feishu status
+pi-feishu logs -n 100
+pi-feishu doctor           # 自检
+pi-feishu stop
+pi-feishu restart
+pi-feishu register-app     # 扫码建应用（终端二维码）
+pi-feishu grant-scopes     # 增量授权
+
+# 从仓库本地跑
+node packages/feishu/bin/pi-feishu.mjs setup
+```
+
+`pi-feishu doctor` 会逐项检查：凭据文件 0600、config 合法、TS 运行时可用、pi 包 ≥1.8.0、凭据可连（`bot/v3/info`）、会话索引可扫、Node ≥20。
+
+---
+
+## 配置与状态文件
+
+全部在 `~/.pi/agent/feishu/`，原子写 + `chmod 0600`：
+
+| 文件 | 内容 |
+|---|---|
+| `credentials.json` | App ID / Secret（**永不回显**） |
+| `config.json` | `ownerOpenId`、`ownerChatId`、`allowedOpenIds`、`defaultCwd`、`excludeUserExtensions`、`maxLiveSessions`、`idleDisposeMinutes`、`dialogTimeoutMs`、`bindCode` |
+| `bind-code.json` | 当前一次性绑定码 + 过期时间 + 失败计数 |
+| `bindings.json` | 飞书 chat ↔ Pi 会话绑定 |
+| `ownership.json` | 会话所有权登记（终端/daemon/pi-web） |
+| `status.json` | daemon 心跳（pid、`wsReady`、`ownerBound`、`lastSeenAt`） |
+| `daemon.pid` | daemon 进程号 |
+| `daemon.log` | 运行日志 |
+| `dedupe.log` | 事件去重（覆盖飞书 6 小时重推窗口） |
+
+`config.json` 常用项：
+
+```json
+{
+  "defaultCwd": "/path/to/project",
+  "allowedOpenIds": ["ou_xxx"],
+  "maxLiveSessions": 5,
+  "idleDisposeMinutes": 30,
+  "dialogTimeoutMs": 600000,
+  "bindCode": { "ttlMinutes": 10, "maxAttemptsPerUser": 5, "maxAttemptsGlobal": 20 }
+}
+```
+
+---
+
+## 故障排查
+
+| 现象 | 原因与处理 |
+|---|---|
+| `/feishu` 没反应 | 插件没装到本会话：`pi list` 确认有 `@nsyan/feishu`，或 `/reload` |
+| 二维码扫不出来 | 终端字体不是等宽、或窗口太窄把点阵折行了。改用向导里的链接（浏览器会打开同一个确认页） |
+| 浏览器没自动打开 | 无 GUI 环境（Linux 无 `DISPLAY`）属预期，手动点链接即可 |
+| 发码没反应 | ① daemon 没跑（`/feishu status`）② 码过期（`/feishu` 选「重新生成」）③ 发错会话（要私聊，不能群聊） |
+| `bind-code.json` 里的码对不上 | 重跑 `/feishu` 或 `pi-feishu bind` 会覆盖；一次只有一个有效码 |
+| 启动报 `Cannot find module 'tsx'` | `tsx` 已挪进 `dependencies`；若仍报错说明装的是旧版，`pi update --extensions` |
+| `doctor` 说 pi 版本不够 | 需要 ≥1.8.0：`pi update` |
+| daemon 状态「未知（pid 被复用）」 | `daemon.pid` 指向的进程不是 daemon。`/feishu stop` 后重启，或直接删 `daemon.pid` 再 start |
+| 同事发消息没回 | 没加白（`allowedOpenIds`），或加了没重启 daemon |
+| 群里发消息没反应 | 群聊默认不响应（P2）。只在单聊可用 |
+
+日志优先看：
+
+```bash
+/feishu logs          # 最近 60 行
+pi-feishu logs -n 200
+```
+
+---
+
+## 安全模型
+
+- **飞书侧 = 完全信任**。pi 没有权限系统，通过飞书发来的消息等价于你在终端里输入。能发消息的人能让 agent 读写你机器上的文件、执行命令。
+- **凭据不出本机**：App Secret 只写 `~/.pi/agent/feishu/credentials.json`（0600），不进对话上下文、不回显、不打日志。
+- **owner 唯一**：绑定码只能在终端生成，只认第一个回码的人；绑定后卡片操作校验 `open_id ∈ {owner} ∪ allowlist`，owner-only 卡（trust/模型/确认框）另校验 `=== owner`。
+- **两者皆空 = 拒绝所有人**（含卡片回调），唯一例外是 provisioning 期的 6 位码。
+- **对外零监听**：不提供任何 HTTP 服务，只出站连飞书 WS。
+- **终端专用扩展**：daemon 会话以 `mode:"rpc"` 装配，TUI 向扩展（调 `ctx.ui.setTitle` / `onTerminalInput` 的）可能不兼容，用 `excludeUserExtensions` 排除。
+
+---
+
+## 开发
+
+```bash
+pnpm --filter @nsyan/feishu test        # 147 项
+pnpm --filter @nsyan/feishu typecheck
+
+# 单文件
+npx tsx --test "test/wizard.test.ts"
+
+# 直接驱动本地源码（不经已安装的包）
+npx tsx -e 'import { snapshot } from "./src/setup/wizard.ts"; console.log(snapshot())'
+```
+
+目录结构：
+
+```
+packages/feishu/
+├── index.ts                 # 扩展入口：/feishu 命令、owner 登记
+├── bin/pi-feishu.mjs        # 终端 CLI（与向导等价）
+├── src/
+│   ├── core/                # 纯逻辑，零 pi 运行时依赖
+│   │   ├── setup.ts         #   向导状态机 / 清单 / 绑定码展示
+│   │   ├── credentials.ts   #   凭据 0600 读写
+│   │   ├── daemon-state.ts  #   pid + 心跳判活（不联网）
+│   │   ├── qr.ts            #   URL → 半块字符二维码
+│   │   ├── policy.ts        #   owner/allowlist/绑定码状态机
+│   │   └── ...
+│   ├── setup/               # 向导的 I/O 边界
+│   │   ├── wizard.ts        #   三段式流程
+│   │   ├── register-app.ts  #   扫码建应用（SDK registerApp）
+│   │   ├── daemon-control.ts#   启停 daemon
+│   │   └── browser.ts       #   跨平台开浏览器
+│   ├── ui/render.ts         # OSC 8 超链接 / CJK 宽度 / 面板排版
+│   ├── cards/               # 飞书卡片 JSON 构建
+│   ├── feishu/              # transport + inbound 解析
+│   ├── pi/                  # SDK 装配、会话宿主、所有权
+│   ├── runtime.ts           # daemon 编排
+│   └── daemon.ts            # daemon 进程入口
+└── test/
+```
+
+**验证纪律**（见仓库 AGENTS.md）：会话里的 `/feishu` 跑的是**已安装的包**，不是你刚改的源码。改完要验证只能走两条路——用 `tsx` 直接驱动 `src/`，或发版 → 重装 → `/reload`。
+
+---
+
+## 许可
+
+[MIT](../../LICENSE)

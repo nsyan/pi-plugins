@@ -1,6 +1,8 @@
 /**
- * 卡片构建（纯函数，产出飞书 CardKit 2.0 JSON）：对照草图 ①–⑫。
+ * 卡片构建（纯函数，产出飞书卡片 JSON，schema 1.0）：对照草图 ①–⑫。
  * 按钮统一 value={a:<action>, ...args}，回调路由在 runtime 解 a 字段。
+ * ⚠ 实测（log_id 20261207192241…）：schema 2.0 不支持 tag:"action" 容器、markdown 不支持 id 属性；
+ *   我们不用 cardkit 打字机（流式=节流 patch 整卡替换），1.0 完全覆盖且按钮用 value 回调最直接。
  * 预算：卡片 ≤30KB/200 组件（constants）；分页按 REPLAY_PAGE_BUDGET_BYTES。
  */
 
@@ -44,49 +46,47 @@ export function buildCard(input: CardInput): object {
   const elements: object[] = [];
   if (input.markdown) elements.push({ tag: "markdown", content: input.markdown });
   if (input.buttons?.length) {
-    elements.push({
-      tag: "action",
-      actions: input.buttons.map((b) => ({
-        tag: "button",
-        text: { tag: "plain_text", content: b.text },
-        type: BTN_TYPE[b.type ?? "default"],
-        width: "default",
-        value: { a: b.action, ...(b.args ?? {}) },
-        ...(b.disabled ? { disabled: true } : {}),
-      })),
-    });
+    // action 容器内按钮不宜过多：按 6 个一组分行
+    for (let i = 0; i < input.buttons.length; i += 6) {
+      elements.push({
+        tag: "action",
+        actions: input.buttons.slice(i, i + 6).map((b) => ({
+          tag: "button",
+          text: { tag: "plain_text", content: b.text },
+          type: BTN_TYPE[b.type ?? "default"],
+          value: { a: b.action, ...(b.args ?? {}) },
+          ...(b.disabled ? { disabled: true } : {}),
+        })),
+      });
+    }
   }
   if (input.note) elements.push({ tag: "note", elements: [{ tag: "plain_text", content: input.note }] });
   return {
-    schema: "2.0",
+    schema: "1.0",
     config: { wide_screen_mode: true, update_multi: true },
     header: {
       title: { tag: "plain_text", content: input.title },
       template: TONE[input.tone ?? "blue"],
-      ...(input.subtitle ? { subtitle: { tag: "plain_text", content: input.subtitle } } : {}),
     },
-    body: { elements },
+    elements,
   };
 }
 
-/** 流式卡片初始态：仅 header + markdown_1 + 「停止」按钮（流式期间不能靠回调响应更新卡片，但按钮可下发） */
+/** 流式卡：1.0 结构（节流 patch 整卡替换推进正文；打字机效果留给 cardkit 升级路径） */
 export function buildStreamCard(input: { title: string; tone?: CardTone; initialText: string; stopAction?: string }): object {
   return {
-    schema: "2.0",
-    config: { wide_screen_mode: true, update_multi: true, streaming_mode: true, summary: { content: "生成中…" } },
+    schema: "1.0",
+    config: { wide_screen_mode: true, update_multi: true },
     header: {
       title: { tag: "plain_text", content: input.title },
       template: TONE[input.tone ?? "blue"],
-      subtitle: { tag: "plain_text", content: "正在生成…" },
     },
-    body: {
-      elements: [
-        { tag: "markdown", content: input.initialText, id: "markdown_1" },
-        ...(input.stopAction
-          ? [{ tag: "action", actions: [{ tag: "button", text: { tag: "plain_text", content: "■ 停止" }, type: "danger", width: "default", value: { a: input.stopAction } }] }]
-          : []),
-      ],
-    },
+    elements: [
+      { tag: "markdown", content: input.initialText },
+      ...(input.stopAction
+        ? [{ tag: "action", actions: [{ tag: "button", text: { tag: "plain_text", content: "■ 停止" }, type: "danger", value: { a: input.stopAction } }] }]
+        : []),
+    ],
   };
 }
 
@@ -101,19 +101,19 @@ export function buildFinalCard(input: { title: string; markdown: string; toolLin
   if (input.toolLines?.length) {
     elements.push({ tag: "markdown", content: input.toolLines.map((l) => `- ${l}`).join("\n") });
   }
-  elements.push({ tag: "markdown", content: input.markdown, id: "markdown_1" });
+  elements.push({ tag: "markdown", content: input.markdown });
   if (input.truncated) {
     elements.push({
       tag: "action",
-      actions: [{ tag: "button", text: { tag: "plain_text", content: "内容较长，已截断 · 查看完整回复" }, type: "primary", width: "default", value: { a: "browse", view: "full", last: "1", sid: input.sessionId } }],
+      actions: [{ tag: "button", text: { tag: "plain_text", content: "内容较长，已截断 · 查看完整回复" }, type: "primary", value: { a: "browse", view: "full", last: "1", sid: input.sessionId } }],
     });
   }
   elements.push({ tag: "action", actions: buttons });
   return {
-    schema: "2.0",
-    config: { wide_screen_mode: true, update_multi: true, streaming_mode: false, summary: { content: "已完成" } },
-    header: { title: { tag: "plain_text", content: input.title }, template: "blue", subtitle: { tag: "plain_text", content: "已完成" } },
-    body: { elements },
+    schema: "1.0",
+    config: { wide_screen_mode: true, update_multi: true },
+    header: { title: { tag: "plain_text", content: input.title }, template: "blue" },
+    elements,
   };
 }
 
@@ -177,16 +177,79 @@ export function sessionRowMarkdown(title: string, meta: string): string {
   return `**${esc(title)}**  \n${esc(meta)}`;
 }
 
-export const HELP_MARKDOWN = [
-  "**Pi 命令**",
-  "- `/new [路径]` 新建会话（默认项目取自配置）",
-  "- `/resume [all] [关键词]` 恢复会话：分页列表 + 搜索",
-  "- `/switch 名称 或 #序号` 切换绑定会话",
-  "- `/name 名称` 给会话命名",
-  "- `/model` 切换模型 / 思考强度",
-  "- `/browse [chat|full|thinking]` 只读回放",
-  "- `/stop` 停止当前生成",
-  "- `/forget` 解除绑定（不动会话文件）",
-  "- `/steer 文本`（P1）插话",
-  "- `/export`（P1）导出 HTML",
-].join("\n");
+/** 按钮 → 1.0 button 元素（width:fill 撑满所在 column，保证等宽） */
+function toButton(b: Button): object {
+  return {
+    tag: "button",
+    text: { tag: "plain_text", content: b.text },
+    type: BTN_TYPE[b.type ?? "default"],
+    width: "fill",
+    value: { a: b.action, ...(b.args ?? {}) },
+    ...(b.disabled ? { disabled: true } : {}),
+  };
+}
+
+/**
+ * 等宽按钮网格：column_set(flex_mode=stretch) + 每列 weight 1 + button width:fill。
+ * 2 列是桌面/手机都能接受的密度；文字不带 emoji——emoji 在飞书里渲染成尺寸不一的小图，
+ * 是「按钮大小不一样」的主要观感来源。
+ */
+function buttonGrid(buttons: Button[], perRow = 2): object[] {
+  const out: object[] = [];
+  for (let i = 0; i < buttons.length; i += perRow) {
+    const cols = buttons.slice(i, i + perRow).map((b) => ({
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "center",
+      elements: [toButton(b)],
+    }));
+    while (cols.length < perRow) cols.push({ tag: "column", width: "weighted", weight: 1, vertical_align: "center", elements: [] });
+    out.push({ tag: "column_set", flex_mode: "stretch", horizontal_spacing: "default", columns: cols });
+  }
+  return out;
+}
+
+/** /help（或「菜单」）卡：等宽两列按钮，语义分组（会话 / 生成 / 其它），纯文字无 emoji */
+export function buildMenuCard(): object {
+  const groups: Array<{ label: string; buttons: Button[] }> = [
+    {
+      label: "会话",
+      buttons: [
+        { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary" },
+        { text: "会话列表", action: "cmd", args: { name: "resume" } },
+        { text: "查看回放", action: "cmd", args: { name: "browse" } },
+        { text: "命名会话", action: "cmd", args: { name: "name" } },
+      ],
+    },
+    {
+      label: "生成",
+      buttons: [
+        { text: "模型 / 思考", action: "cmd", args: { name: "model" } },
+        { text: "插话", action: "cmd", args: { name: "steer" } },
+        { text: "停止生成", action: "cmd", args: { name: "stop" }, type: "danger" },
+        { text: "导出 HTML", action: "cmd", args: { name: "export" } },
+      ],
+    },
+    {
+      label: "其它",
+      buttons: [{ text: "解除绑定", action: "cmd", args: { name: "forget" } }],
+    },
+  ];
+  const elements: object[] = [];
+  for (const g of groups) {
+    elements.push({ tag: "markdown", content: `**${g.label}**` });
+    elements.push(...buttonGrid(g.buttons));
+  }
+  elements.push({
+    tag: "note",
+    elements: [{ tag: "plain_text", content: "命名 / 插话：点击后直接回复内容。/new 路径、/switch #序号 可用文本。" }],
+  });
+  return {
+    schema: "1.0",
+    config: { wide_screen_mode: true },
+    header: { title: { tag: "plain_text", content: "Pi 菜单" }, template: "blue" },
+    elements,
+  };
+}
+
