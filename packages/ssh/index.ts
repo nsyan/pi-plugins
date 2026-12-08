@@ -16,6 +16,7 @@ import { describeHosts } from "./src/prompt.js";
 import { createRuntime } from "./src/runtime.js";
 import { confirmRemoteAction } from "./src/ui/confirm.js";
 import { handleSshCommand, type PanelDeps } from "./src/ui/panel.js";
+import { readSecret } from "./src/ui/secret.js";
 
 const runtime = createRuntime();
 
@@ -26,41 +27,6 @@ function text(value: string, details: unknown, isError = false) {
 function failure(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return text(message, { error: message }, true);
-}
-
-async function readSecret(
-  ctx: { ui: { confirm: (title: string, message: string) => Promise<boolean>; input: (title: string, placeholder?: string) => Promise<string | undefined>; onTerminalInput?: (handler: (data: string) => { consume?: boolean } | undefined) => () => void; setStatus?: (key: string, value: string | undefined) => void } },
-  title: string,
-  prompt: string,
-): Promise<string | undefined> {
-  if (!ctx.ui.onTerminalInput || !ctx.ui.setStatus) {
-    const accepted = await ctx.ui.confirm(title, "当前界面不能掩码。密码会明文输入，并且只进本次调用，不写入命令。继续？");
-    if (!accepted) return undefined;
-    return ctx.ui.input(prompt, title);
-  }
-  const setStatus = ctx.ui.setStatus.bind(ctx.ui);
-  setStatus("ssh-secret", prompt);
-  return new Promise((resolve) => {
-    let value = "";
-    const off = ctx.ui.onTerminalInput!((data) => {
-      if (data === "\r" || data === "\n") {
-        off();
-        setStatus("ssh-secret", undefined);
-        resolve(value);
-        return { consume: true };
-      }
-      if (data === "\u0003" || data === "\u001b") {
-        off();
-        setStatus("ssh-secret", undefined);
-        resolve(undefined);
-        return { consume: true };
-      }
-      if (data === "\u007f" || data === "\b") value = value.slice(0, -1);
-      else value += data;
-      setStatus("ssh-secret", "*".repeat(value.length) || prompt);
-      return { consume: true };
-    });
-  });
 }
 
 /**

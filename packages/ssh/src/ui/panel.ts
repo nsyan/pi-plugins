@@ -50,7 +50,7 @@ export interface PanelDeps {
   runtime: PanelRuntime;
   /** 远端动作确认（index.ts 的 confirmUiOf(ctx)），执行命令时用 */
   confirmUi(ctx: any): unknown;
-  /** 掩码输入密码（index.ts 的 readSecret），密码不进对话记录 */
+  /** 输入密码（src/ui/secret.ts 的 readSecret：真 TUI 掩码，其余明文兜底），密码不进对话记录 */
   readSecret(ctx: any, title: string, prompt: string): Promise<string | undefined>;
   configPath?: string;
   secretsPath?: string;
