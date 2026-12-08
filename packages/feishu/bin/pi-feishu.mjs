@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { randomInt } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -188,6 +188,38 @@ function ask(q) {
   });
 }
 
+/**
+ * 宿主 pi 包目录（与 src/pi/host-sdk.ts 同一套思路的轻量版，bin 是裸 node 只能这么写）：
+ * env → 全局 npm root → PATH 上的 pi。
+ */
+function hostPiDir() {
+  const NAME = "@earendil-works/pi-coding-agent";
+  const isPkg = (d) => {
+    try {
+      return JSON.parse(readFileSync(join(d, "package.json"), "utf8")).name === NAME;
+    } catch {
+      return false;
+    }
+  };
+  if (process.env.PI_PACKAGE_DIR && isPkg(process.env.PI_PACKAGE_DIR)) return process.env.PI_PACKAGE_DIR;
+  const candidates = [];
+  try {
+    candidates.push(join(execSync("npm root -g", { encoding: "utf8", timeout: 5000 }).trim(), ...NAME.split("/")));
+  } catch {}
+  for (const p of (process.env.PATH ?? "").split(":")) {
+    if (!p) continue;
+    try {
+      let real = execSync(`python3 -c "import os;print(os.path.realpath('${join(p, "pi")}'))"`, { encoding: "utf8", timeout: 3000 }).trim();
+      for (let i = 0; i < 8 && real; i++) {
+        if (isPkg(real)) return real;
+        real = dirname(real);
+      }
+    } catch {}
+  }
+  for (const d of candidates) if (isPkg(d)) return d;
+  return undefined;
+}
+
 async function start(detach) {
   if (!existsSync(credsPath)) throw new Error(`缺凭据：先 pi-feishu setup（或 register-app）`);
   const runner = await tsRunner();
@@ -206,7 +238,7 @@ async function start(detach) {
       detached: true,
       stdio: ["ignore", out, out],
       cwd: pkgRoot,
-      env: { ...process.env, FEISHU_LOG_FILE: logPath },
+      env: { ...process.env, FEISHU_LOG_FILE: logPath, ...(hostPiDir() ? { PI_PACKAGE_DIR: hostPiDir() } : {}) },
     });
     // pid 由 daemon 自己写（它先抢 daemon.lock 再写 pid）：
     // 这里抢先写会把「抢锁失败随即退出」的子进程 pid 留在盘上，
@@ -217,20 +249,24 @@ async function start(detach) {
       exit.code = code;
       exit.signal = signal;
     });
+    // 等一个「短稳定期」再报成功：daemon 抢到锁就会写 pid，但凭据无效/已存在实例时
+    // 它会在 ~150ms 内退出——只看「pid 文件出现」会把崩溃报成启动成功。
+    let started = false;
     const deadline = Date.now() + 1500;
     while (Date.now() < deadline) {
-      if (exit.code !== null || exit.signal !== null) {
-        throw new Error(
-          `daemon 启动后立即退出（code=${exit.code ?? "-"} signal=${exit.signal ?? "-"}）。` +
-            `常见原因：已有一个 daemon 在跑（看 ${join(cfgDir, "daemon.lock")}）、凭据无效。日志：${logPath}`,
-        );
-      }
-      const alive = isRunning();
-      if (alive) {
-        console.log(`daemon 已后台启动 pid=${readJSON(pidPath, 0)}（日志 ${logPath}，运行时 ${runner.kind}）`);
-        return;
-      }
+      if (exit.code !== null || exit.signal !== null) break;
+      if (isRunning()) started = true;
       await new Promise((r) => setTimeout(r, 100));
+    }
+    if (exit.code !== null || exit.signal !== null) {
+      throw new Error(
+        `daemon 启动后立即退出（code=${exit.code ?? "-"} signal=${exit.signal ?? "-"}）。` +
+          `常见原因：已有一个 daemon 在跑（看 ${join(cfgDir, "daemon.lock")}）、凭据无效。日志：${logPath}`,
+      );
+    }
+    if (started) {
+      console.log(`daemon 已后台启动 pid=${readJSON(pidPath, 0)}（日志 ${logPath}，运行时 ${runner.kind}）`);
+      return;
     }
     console.log(`daemon 启动中（pid=${child.pid}），1.5s 内未见 pid 文件；用 pi-feishu logs 看进展`);
     return;
@@ -305,68 +341,6 @@ async function doctor() {
   });
   const code = await new Promise((r) => child.on("exit", (c) => r(c ?? 1)));
   process.exit(code);
-}
-
-async function doctorInline() {
-  const checks = [];
-  const check = async (name, fn) => {
-    try {
-      const v = await fn();
-      checks.push([name, "✅", v ?? ""]);
-    } catch (e) {
-      checks.push([name, "❌", e?.message ?? String(e)]);
-    }
-  };
-  await check("凭据文件 0600", () => {
-    if (!existsSync(credsPath)) throw new Error("缺 credentials.json，先 setup 或 register-app");
-    return readJSON(credsPath).appId;
-  });
-  await check("config 合法", async () => {
-    const { loadConfig, validateConfig } = await import("../src/core/config.ts");
-    const errs = validateConfig(loadConfig(configPath));
-    if (errs.length) throw new Error(errs.join("；"));
-    return `defaultCwd=${loadConfig(configPath).defaultCwd || "(空)"}`;
-  });
-  await check("TS 运行时", async () => {
-    const r = await tsRunner();
-    if (!r) throw new Error("tsx 与 jiti 都不可用：npm i -g tsx");
-    return r.kind;
-  });
-  await check("pi 包同版", async () => {
-    const { resolvePiPackageJson } = await import("../src/pi/export.ts");
-    const v = JSON.parse(readFileSync(resolvePiPackageJson(), "utf8")).version;
-    // 只要求 ≥ 1.8.0（daemon 依赖的 SDK 契约从 1.8.0 起稳定），不再写死等号
-    const [maj, min] = v.split(".").map(Number);
-    if (maj < 1 || (maj === 1 && min < 8)) throw new Error(`需要 ≥1.8.0，实际 ${v}`);
-    return v;
-  });
-  await check("pi SDK 可加载（import 冒烟）", async () => {
-    // 版本号对得上不代表能加载：peer 依赖被换成不兼容版本时，这里才暴露 ESM 链接错误。
-    const m = await import("@earendil-works/pi-coding-agent");
-    if (typeof m.createAgentSessionFromServices !== "function") throw new Error("缺少 createAgentSessionFromServices");
-    return "ok";
-  });
-  await check("凭据可连（bot/info）", async () => {
-    const Lark = await import("@larksuiteoapi/node-sdk");
-    const c = readJSON(credsPath);
-    const client = new Lark.Client({ appId: c.appId, appSecret: c.appSecret, loggerLevel: Lark.LoggerLevel.error });
-    const r = await client.request({ method: "GET", url: "/open-apis/bot/v3/info" });
-    const bot = r?.data?.bot ?? r?.bot;
-    if (!bot) throw new Error(r?.msg ?? "无返回");
-    return `${bot.app_name}（${bot.activate_status === 2 ? "已启用" : "未启用"}）`;
-  });
-  await check("会话索引可扫", async () => {
-    const { scanSessions } = await import("../src/core/session-index.ts");
-    const n = scanSessions(join(homedir(), ".pi", "agent", "sessions")).length;
-    return `${n} 个会话`;
-  });
-  await check("Node ≥ 20", () => {
-    const [a] = process.versions.node.split(".");
-    if (Number(a) < 20) throw new Error(process.versions.node);
-    return process.versions.node;
-  });
-  for (const [n, ok, v] of checks) console.log(`${ok} ${n}${v ? ` — ${v}` : ""}`);
-  process.exit(checks.every(([, ok]) => ok === "✅") ? 0 : 1);
 }
 
 async function runScript(name) {

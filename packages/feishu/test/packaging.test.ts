@@ -58,26 +58,57 @@ function pkgName(spec: string): string {
   return spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0];
 }
 
-test("源码里的每个运行期依赖都必须声明在 dependencies（pi 用 --omit=peer 安装，peer 不会被装）", () => {
+/** pi docs/packages.md:112-116：这些包由宿主提供，只能写进 peerDependencies 且范围 "*" */
+const HOST_PROVIDED = new Set([
+  "@earendil-works/pi-agent-core",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-tui",
+  "@mariozechner/pi-agent-core",
+  "@mariozechner/pi-ai",
+  "@mariozechner/pi-coding-agent",
+  "@mariozechner/pi-tui",
+  "@sinclair/typebox",
+  "typebox",
+]);
+
+test("宿主提供的包只能在 peerDependencies 且写 \"*\"（pi 安装用 --omit=peer，还禁止 dependencies 里的物理副本）", () => {
+  for (const name of HOST_PROVIDED) {
+    const inDeps = Object.hasOwn(pkg.dependencies ?? {}, name);
+    assert.equal(inDeps, false, `${name} 不能出现在 dependencies（pi 会报 duplicate runtime modules 警告）`);
+  }
+  assert.equal(Object.hasOwn(pkg.dependencies ?? {}, "@earendil-works/pi-coding-agent"), false);
+  assert.equal(pkg.peerDependencies?.["@earendil-works/pi-coding-agent"], "*", "peer 范围必须是 \"*\"");
+});
+
+test("源码里不得静态值导入宿主包（真实安装后解析不到，动态 import 才走 host-sdk 定位）", () => {
+  const files = [...sourceFiles(join(pkgRoot, "src")), join(pkgRoot, "index.ts")];
+  const problems: string[] = [];
+  for (const file of files) {
+    for (const imp of runtimeImports(readFileSync(file, "utf8"))) {
+      if (!HOST_PROVIDED.has(pkgName(imp.specifier))) continue;
+      // 动态 import() 是允许的（host-sdk.ts 就是靠它兜底）
+      if (imp.line.startsWith("import(")) continue;
+      problems.push(`${file.replace(`${pkgRoot}/`, "")}: 静态导入宿主包 ${imp.specifier}（应改成 import type 或走 host-sdk）`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test("非宿主依赖必须声明在 dependencies（daemon 是独立进程，得自带）", () => {
   const files = [...sourceFiles(join(pkgRoot, "src")), join(pkgRoot, "index.ts")];
   const problems: string[] = [];
   for (const file of files) {
     for (const imp of runtimeImports(readFileSync(file, "utf8"))) {
       if (!isBare(imp.specifier)) continue;
       const name = pkgName(imp.specifier);
+      if (HOST_PROVIDED.has(name)) continue; // 上一条用例负责
       if (deps.has(name)) continue;
       const where = file.replace(`${pkgRoot}/`, "");
-      problems.push(`${where}: 运行期导入了 ${name}，但它在 ${devDeps.has(name) ? "devDependencies" : "peerDependencies/未声明"} 里（真实安装后解析不到）`);
+      problems.push(`${where}: 运行期导入了 ${name}，但它在 ${devDeps.has(name) ? "devDependencies" : "peerDependencies/未声明"} 里`);
     }
   }
   assert.deepEqual(problems, []);
-});
-
-test("pi SDK 必须在 dependencies 且锁到具体版本（daemon 是独立进程，必须自带一份）", () => {
-  assert.ok(deps.has("@earendil-works/pi-coding-agent"), "@earendil-works/pi-coding-agent 必须在 dependencies");
-  const v = pkg.dependencies["@earendil-works/pi-coding-agent"];
-  assert.match(v, /^\d+\.\d+\.\d+$/, `应锁到具体版本，实际 ${v}`);
-  assert.equal(pkg.peerDependencies?.["@earendil-works/pi-coding-agent"], undefined, "同一个包不要既是 dependency 又是 peer（--omit=peer 下语义混乱）");
 });
 
 test("files 覆盖所有运行期入口（index.ts / src / bin / scripts / README / LICENSE）", () => {
@@ -85,7 +116,8 @@ test("files 覆盖所有运行期入口（index.ts / src / bin / scripts / READM
   for (const need of ["index.ts", "src/", "bin/", "scripts/", "README.md", "LICENSE"]) {
     assert.ok(files.includes(need), `package.json files 缺 ${need}`);
   }
-  assert.equal(pkg.bin?.["pi-feishu"], "./bin/pi-feishu.mjs", "bin 指向要存在且可执行");
+  // npm publish 会告警并「cleaned」掉 ./ 前缀，所以允许两种写法
+  assert.match(pkg.bin?.["pi-feishu"] ?? "", /^\.?\/?bin\/pi-feishu\.mjs$/, "bin 指向要存在且可执行");
 });
 
 test("prepublishOnly 必须跑 tsc + 单测（这轮复核的缺陷全靠它挡）", () => {

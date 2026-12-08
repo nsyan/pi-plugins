@@ -73,8 +73,14 @@ async function main(): Promise<void> {
     process.exit(0);
   }
   writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600 });
-  // 任何路径退出（含 fatal）都别把锁留给下一次启动
-  process.once("exit", () => releaseInstanceLock(lockPath));
+  // 任何路径退出（含 fatal/crash）都别把锁和 pid 留给下一次：否则 status 会对着
+  // 一个残留 pid 说「已停止（残留 pid 文件）」，重启时也要多绕一圈。
+  process.once("exit", () => {
+    releaseInstanceLock(lockPath);
+    try {
+      if (existsSync(pidPath) && Number(readFileSync(pidPath, "utf8").trim()) === process.pid) unlinkSync(pidPath);
+    } catch {}
+  });
 
   const cfg = loadConfig(cfgPath);
   const creds = JSON.parse(readFileSync(join(paths.configDir, "credentials.json"), "utf8"));

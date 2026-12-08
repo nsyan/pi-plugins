@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadCredentials } from "../core/credentials.js";
 import { daemonState } from "../core/daemon-state.js";
+import { resolveHostPackageDir } from "../pi/host-sdk.js";
 
 export interface StartResult {
   ok: boolean;
@@ -50,6 +51,9 @@ export async function startDaemon(opts: StartOptions): Promise<StartResult> {
 
   mkdirSync(dir, { recursive: true });
   const out = openSync(logPath, "a");
+  // daemon 是独立进程，宿主 SDK 只能靠 PI_PACKAGE_DIR 告诉它在哪
+  // （host-provided 包不会出现在 node_modules 里，见 src/pi/host-sdk.ts）。
+  const hostDir = resolveHostPackageDir();
   let child;
   try {
     child = spawn(process.execPath, ["--import", "tsx", entry], {
@@ -57,7 +61,7 @@ export async function startDaemon(opts: StartOptions): Promise<StartResult> {
       stdio: ["ignore", out, out],
       cwd: root,
       // FEISHU_CONFIG_DIR 让 daemon 读写调用方指定的目录（向导传的可能是临时目录/自定义路径）
-      env: { ...process.env, FEISHU_LOG_FILE: logPath, FEISHU_CONFIG_DIR: dir },
+      env: { ...process.env, FEISHU_LOG_FILE: logPath, FEISHU_CONFIG_DIR: dir, ...(hostDir ? { PI_PACKAGE_DIR: hostDir } : {}) },
     });
   } catch (e) {
     return { ok: false, error: (e as Error).message };

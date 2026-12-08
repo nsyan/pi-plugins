@@ -10,9 +10,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadConfig, validateConfig } from "../core/config.js";
 import { scanSessions } from "../core/session-index.js";
-import { resolvePiPackageJson } from "../pi/export.js";
+import { hostVersion } from "../pi/host-sdk.js";
+import { loadHostSdk } from "../pi/host-sdk.js";
 import { defaultConfigDir } from "../core/credentials.js";
 
 const dir = process.env.FEISHU_CONFIG_DIR ?? defaultConfigDir();
@@ -44,15 +46,16 @@ export async function runDoctor(): Promise<Row[]> {
     return `defaultCwd=${loadConfig(configPath).defaultCwd || "(空)"}`;
   });
 
-  await check("pi SDK 可加载（import 冒烟）", async () => {
-    // 版本号对得上不代表能加载：装在 node_modules 里的副本缺依赖时，这里才暴露链接错误。
-    const m = await import("@earendil-works/pi-coding-agent");
+  await check("宿主 pi SDK 可加载（daemon 就是这么找的）", async () => {
+    // 与 daemon 完全同一条解析路径：找不到就别指望服务能起来
+    const m = await loadHostSdk();
     if (typeof m.createAgentSessionFromServices !== "function") throw new Error("缺少 createAgentSessionFromServices");
     return "ok";
   });
 
-  await check("pi 包同版（daemon 自带的那份）", () => {
-    const v = JSON.parse(readFileSync(resolvePiPackageJson(), "utf8")).version;
+  await check("宿主 pi 版本", () => {
+    const v = hostVersion();
+    if (!v) throw new Error("找不到宿主 pi 包（设置 PI_PACKAGE_DIR）");
     // 只要求 ≥ 1.8.0（daemon 依赖的 SDK 契约从 1.8.0 起稳定），不写死等号
     const [maj, min] = v.split(".").map(Number);
     if (maj < 1 || (maj === 1 && min < 8)) throw new Error(`需要 ≥1.8.0，实际 ${v}`);
@@ -102,4 +105,6 @@ export async function main(): Promise<void> {
   process.exit(rows.every(([, ok]) => ok) ? 0 : 1);
 }
 
-void main;
+// 直接 `tsx src/setup/doctor-cli.ts` 时自动跑；被 import（测试/嵌入）时只导出
+const invokedDirectly = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
+if (invokedDirectly) await main();

@@ -7,22 +7,26 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolveHostPackageDir } from "./host-sdk.js";
 
-/** 定位钉版包内的 dist/bundle/cli.js */
+/**
+ * 定位宿主的 dist/bundle/cli.js。
+ * 不能用 `import.meta.resolve` 一家包打：宿主包是 host-provided（peer + `--omit=peer`），
+ * 真实安装后从插件目录根本解析不到 —— 见 host-sdk.ts。
+ */
 export function resolvePiCli(): string {
-  // entry = <pkg>/dist/index.js → <pkg>/dist/bundle/cli.js
-  const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
-  const cli = new URL("./bundle/cli.js", entry);
-  const p = fileURLToPath(cli);
+  const dir = resolveHostPackageDir();
+  if (!dir) throw new Error("找不到宿主 pi 包（设置 PI_PACKAGE_DIR 或 npm i -g @earendil-works/pi-coding-agent）");
+  const p = join(dir, "dist", "bundle", "cli.js");
   accessSync(p, constants.F_OK);
   return p;
 }
 
-/** 钉版包的 package.json 路径（doctor 比对版本用） */
+/** 宿主包的 package.json 路径（doctor 比对版本用） */
 export function resolvePiPackageJson(): string {
-  const entry = import.meta.resolve("@earendil-works/pi-coding-agent"); // dist/index.js
-  return fileURLToPath(new URL("../package.json", entry));
+  const dir = resolveHostPackageDir();
+  if (!dir) throw new Error("找不到宿主 pi 包（设置 PI_PACKAGE_DIR 或 npm i -g @earendil-works/pi-coding-agent）");
+  return join(dir, "package.json");
 }
 
 export interface ExportOptions {

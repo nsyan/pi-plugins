@@ -1,0 +1,16 @@
+{
+  "//": "只给 scripts/pi-release-widget.ts 做类型检查：宿主 SDK 与 @types/node 都从 packages/feishu 的 devDep 解析",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "typeRoots": ["../packages/feishu/node_modules/@types"],
+    "paths": {
+      "@earendil-works/pi-coding-agent": ["../packages/feishu/node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"]
+    }
+  },
+  "include": ["pi-release-widget.ts"]
+}

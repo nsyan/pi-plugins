@@ -6,6 +6,40 @@
 
 > 暂无未发布改动。
 
+## [feishu 0.1.100] - 2026-12-08
+
+### Fixed（packages/feishu）—— 发布产物与仓库一致（`bin` 字段）
+
+- **`bin` 去掉 `./` 前缀**：`npm publish` 会告警 `npm warn publish "bin[pi-feishu]" script name was cleaned` 并**改写已发布 manifest**，导致线上包的 `bin` 与仓库不一致。改为 `"pi-feishu": "bin/pi-feishu.mjs"` 后不再触发改写；`test/packaging.test.ts` 的断言同步放宽两种写法
+- **版本号规则切换**：本版起第三段是**三位计数器**（100–999，不补零），`0.1.3 → 0.1.100` 为一次性基线对齐，之后严格 +1（`0.1.100 → 0.1.101`）；规则由 `scripts/release.py` 强制
+
+## [feishu 0.1.3] - 2026-12-08
+
+> 纠正 0.1.2 的修法：宿主 SDK 不能放 `dependencies`，改回 `peerDependencies: "*"` + 运行时按宿主路径加载，`/reload` 不再弹 host-provided 警告。
+
+### Fixed（packages/feishu）—— 宿主 SDK 回到 peer，daemon 改为按宿主路径加载
+
+- **0.1.2 的修复方式不对**：把 `@earendil-works/pi-coding-agent` 放进 `dependencies` 能让 daemon 解析到，但违反 pi 的 host-provided 规则（`docs/packages.md:112-116`），`/reload` 会弹「Host-provided extension packages must be declared in peerDependencies with a "*" range, not dependencies … create duplicate runtime modules」
+- **正确做法**：manifest 恢复 `peerDependencies: { "@earendil-works/pi-coding-agent": "*" }`，`dependencies` 里不留任何宿主包；新增 `src/pi/host-sdk.ts` 在运行时定位**宿主那一份**并动态 import —— 顺序是 `PI_PACKAGE_DIR`（向导/CLI 起 daemon 时注入）→ 直接解析（仓库/同树）→ 全局 npm root → `PATH` 上的 `pi` 反查包根
+- **`src/pi/sdk.ts` 去掉静态值导入**（改为 `import type` + `loadHostSdk()`）；`src/pi/export.ts` 的 `resolvePiCli()/resolvePiPackageJson()` 同步改用宿主定位（之前真实安装下 `import.meta.resolve` 也解析不到，`/export` 与 doctor 的版本检查都会失败）
+- **`doctor`** 的 SDK 冒烟与版本检查走同一条解析路径，并把该项改名为「宿主 pi SDK 可加载（daemon 就是这么找的）」
+- **测试**：`test/packaging.test.ts` 改成钉住 pi 的规则（宿主包只能在 peer 且为 `"*"`、源码不得静态值导入宿主包、非宿主依赖必须在 dependencies），新增 `test/host-sdk.test.ts`（4 条：`PI_PACKAGE_DIR` 优先 / 真的加载那一份 / 无环境变量时 discovery / 坏路径不算命中）（226 → 231）
+
+## [feishu 0.1.2] - 2026-12-08
+
+> 发布阻断修复版：0.1.0/0.1.1 用 `pi install` 装完之后 daemon 起不来（模块解析失败），本版修复。**0.1.1 装过的人请升级。**
+
+### Fixed（packages/feishu）—— `pi install` 装完之后 daemon 起不来
+
+- **`@earendil-works/pi-coding-agent` 从 peerDependencies 移入 dependencies（锁 1.8.0）**：pi 安装插件用的是 `npm install --omit=dev --omit=peer`（pi-coding-agent 的 `package-manager.js:1627/1637/1655`），**peer 永远不会被装**。扩展本体只用 `import type`（运行时被擦除）所以照常加载，但 `src/pi/sdk.ts` 有真正的值导入，daemon 是独立进程 —— 真实安装后一启动就是 `ERR_MODULE_NOT_FOUND: Cannot find package '@earendil-works/pi-coding-agent' imported from …/src/pi/sdk.ts`，表现为「插件能勾上、`/feishu` 能开、服务起不来」。0.1.0/0.1.1 都存在，仓库内跑测试永远发现不了
+- **`pi-feishu doctor` 在真实安装下三项恒 ❌**：检查和 `await import("../src/core/config.ts")` 靠 Node 22 的 type stripping，而 Node 明确拒绝给 `node_modules` 下的 `.ts` 剥类型（`Stripping types is currently unsupported for files under node_modules`）→ config 合法 / pi 包同版 / 会话索引可扫全部误报失败。doctor 搬到 `src/setup/doctor-cli.ts`，由 bin 用 tsx 起；顺手加「daemon 单实例锁」一项
+- **`pi-feishu start --detach` 把崩溃报成成功**：daemon 抢到锁就写 pid，凭据无效/已有实例时 ~150ms 就退出，原来在循环里一看到 pid 就打印「已后台启动」并自己写 `daemon.pid`（留下假 pid，`stop` 停不掉真正在跑的那个）。改为等一个短稳定期再判定，pid 只由 daemon 自己写；daemon 退出时同时清理 `daemon.lock` 与自己的 pid 文件
+- **测试**：新增 `test/packaging.test.ts`（4 条）钉住不变量——源码里每个**运行期**裸导入必须声明在 `dependencies`（忽略 `import type`、支持跨行 import）、pi SDK 必须是 dependency 且锁具体版本、`files` 覆盖所有入口、`prepublishOnly` 必须跑 tsc + 单测（217 → 226）
+
+### 说明
+
+- 已在**模拟真实安装**（`npm install <tarball> --omit=dev --omit=peer`）的副本上跑过 22 项行为验证 + CLI 五项：字节预算、卡片 `initial_option`/nonce/`max`/200 项截断、索引增量（冷 6.0s → 热 5ms）、单实例锁、跨进程文件锁、UI 宿主 28 成员、`editor` 对话框、绑定码 crypto/`lockedUsers`、`transport` 握手超时、`doctor`、`start --detach`、被单实例挡住、`register-app` 出码
+
 ## [feishu 0.1.1] - 2026-12-08
 
 > 按 pi 1.8.0 / 飞书 SDK 1.77.0 / pi-web 0.21.0 复核后的修复版。daemon 端有启动时序、回调 ack、字节预算三处会真出事的问题，**建议所有 0.1.0 用户升级**。

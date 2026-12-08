@@ -7,17 +7,13 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
-import {
-  createAgentSessionServices,
-  createAgentSessionFromServices,
-  createCodemodeExtension,
-  createMcpExtension,
-  createToolSearchExtension,
+import type {
+  AgentSession,
+  AgentSessionServices,
+  ExtensionUIContext,
   SessionManager,
-  type AgentSession,
-  type AgentSessionServices,
-  type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import { loadHostSdk } from "./host-sdk.js";
 
 export const DEFAULT_AGENT_DIR = join(homedir(), ".pi", "agent");
 
@@ -53,21 +49,24 @@ export interface DaemonSession {
 export async function createDaemonSession(opts: CreateDaemonSessionOptions): Promise<DaemonSession> {
   const agentDir = opts.agentDir ?? DEFAULT_AGENT_DIR;
   const trust = opts.resolveProjectTrust ?? defaultTrustLookup(agentDir);
-  const services = await createAgentSessionServices({
+  // 宿主 SDK 是 host-provided 包（只能声明在 peerDependencies，pi 安装时 --omit=peer 不会装），
+  // 所以这里不能静态 import —— 见 src/pi/host-sdk.ts 的说明。
+  const sdk = await loadHostSdk();
+  const services = await sdk.createAgentSessionServices({
     cwd: opts.cwd,
     agentDir,
     ...(opts.modelRuntimeSignal ? { modelRuntimeSignal: opts.modelRuntimeSignal } : {}),
     resourceLoaderOptions: {
-      extensionFactories: [createMcpExtension(), createCodemodeExtension(), createToolSearchExtension()],
+      extensionFactories: [sdk.createMcpExtension(), sdk.createCodemodeExtension(), sdk.createToolSearchExtension()],
     },
     resourceLoaderReloadOptions: {
       resolveProjectTrust: async () => trust(opts.cwd),
     },
   });
   const sessionManager = opts.sessionPath
-    ? SessionManager.open(opts.sessionPath, opts.sessionDir)
-    : SessionManager.create(opts.cwd, opts.sessionDir);
-  const result = await createAgentSessionFromServices({ services, sessionManager });
+    ? sdk.SessionManager.open(opts.sessionPath, opts.sessionDir)
+    : sdk.SessionManager.create(opts.cwd, opts.sessionDir);
+  const result = await sdk.createAgentSessionFromServices({ services, sessionManager });
   await result.session.bindExtensions({
     uiContext: opts.uiContext,
     mode: "rpc",

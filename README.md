@@ -70,7 +70,7 @@ pnpm test                                 # 运行全部包的测试
 
 # 单包
 pnpm --filter @nsyan/db  test             # 262 项
-pnpm --filter @nsyan/feishu test          # 222 项
+pnpm --filter @nsyan/feishu test          # 231 项
 pnpm --filter @nsyan/ssh test             # 285 项
 pnpm --filter @nsyan/db  typecheck
 pnpm --filter @nsyan/feishu typecheck
@@ -80,13 +80,40 @@ pnpm --filter @nsyan/ssh typecheck
 > `pnpm` workspace 管理；单测用 `tsx --test` + `node:test`，无构建产物（TypeScript 由 pi/tsx 直接加载）。
 > 三个包的 README 都有独立的「开发」与「故障排查」章节，含真机回归要求。
 
+### 发布
+
+三个包共用一个发布脚本（python3 标准库，零依赖）：
+
+```bash
+scripts/release.py feishu --dry-run      # 只看计划：改哪些文件、发哪个版本
+scripts/release.py feishu                # 真发：bump → 改 CHANGELOG/README → tsc+单测 → publish → 等生效 → pi install
+scripts/release.py db --version 1.3.101  # 指定版本/重入（中途失败重跑用）
+scripts/release.py ssh --no-install      # 发完不动本机 pi 插件
+```
+
+脚本替你守住仓库约定，并处理发布链路上那几个坑：
+
+| 环节 | 脚本做的事 |
+|---|---|
+| 版本号 | 第三段是**三位计数器**（100–999，不补零）：每次严格 +1（`0.1.325 → 0.1.326`）；第三段 <100 的包**一次性**基线对齐到 `100`；到 `999` 后回卷 `minor+1 / 100`。`0.1.003` 这类补零写法会被拒绝（不是合法 semver）；`--version` 传当前版本时按「重入」处理 |
+| CHANGELOG | 把 `[Unreleased]` 正文搬成 `## [<pkg> <ver>] - <日期>`；章节已存在则跳过 |
+| 根 README | 自动替换「当前版本」里的包版本号、回填用例数（**该版本的要点描述仍需人工补一句**） |
+| 测试 | `tsc -p tsconfig.typecheck.json` + `npm test -- --test-reporter=tap`（借 TAP 的完成条数算真实百分比），不过就中止并回滚 |
+| 发布 | `npm publish --registry=https://registry.npmjs.org`，在 **PTY** 里跑，自动应答 `Press ENTER`，网页授权链接直接打印（也可 `--otp 123456`）；`E409/E403 已发布` 视为幂等成功 |
+| 等待生效 | 先查源站（`?write=true`），再等公开路径过 CDN 缓存——否则紧接着的 `pi install` 会 `ETARGET` |
+| 收尾 | `pi install npm:<name>@<ver>`，最后打印 `PUBLISHED` / `INSTALLED` 两行版本 |
+| 进度卡片 | 脚本把进度写成 NDJSON（`/tmp/<pkg>-release-<ver>.ndjson`），`scripts/release-card.py <ndjson>` 渲染成卡片（`--watch` 逐秒刷新）；适合粘进会话/PR/飞书 |
+| 进度 | 每个节点一行 `[ 42%] ▸ 单测`（实时 flush，不用 `\r` 覆盖，pi 会话/CI/`tail -f` 都能按行看）；同一份写进 `/tmp/<pkg>-release-<ver>.log`；等待类阶段（浏览器授权、registry 生效）有 8s 心跳与探测次数上报 |
+
+任何一步失败都会把已改的文件回滚。为什么用 Python 而不是 Node：2FA 下的 `npm publish` 必须有 PTY，Node 标准库拿不到 pty（要原生依赖）。
+
 ## 🤝 贡献
 
 欢迎提交插件或改进建议。新增插件放在 `packages/` 下，遵循现有包结构与零 pi 运行时依赖的 core/dialects 分层约定。
 
 ## 📜 更新记录
 
-见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.9**、ssh **0.1.8**、feishu **0.1.1**（2026-12-08：db/ssh 修复 `ctx.mode` 不可信：pi-web 从 0.10 起把 `mode` 谎报成 `tui`，db/ssh 的确认框因此在网页里退化成裸 ANSI 面板且无按钮，现改用 `ui.getAllThemes()` 探真伪，非真终端一律退回宿主原生 `confirm()` 渲染同一份 Markdown；feishu 的会话登记随之把 pi-web 记为 `owner=other`，拒绝话术从「请先在终端 /exit」改为「被 pi-web(pid …) 使用」。feishu 另按 pi 1.8.0 / 飞书 SDK 1.77.0 / pi-web 0.21.0 复核修了一批真会出事的缺陷：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB 字节上限、无单实例锁导致消息回两遍，以及 `register-app` 脚本依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）。上一版：feishu **0.1.0**（2026-12-08，装完在 pi 会话里跑 `/feishu` 走完整个绑定流程：扫码建应用、起 daemon、6 位码绑 owner；含只读回放、分叉、卡片三态、会话所有权仲裁）、db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
+见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.9**、ssh **0.1.8**、feishu **0.1.100**（2026-12-08：feishu 0.1.3 纠正 0.1.2 的修法——宿主 SDK 不能放 `dependencies`（pi 会判 host-provided 违规并弹「duplicate runtime modules」警告），改回 `peerDependencies: "*"` + 运行时按 `PI_PACKAGE_DIR`/全局 npm root/PATH 上的 `pi` 定位宿主那份动态加载；0.1.2 修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，而 daemon 是独立进程且要值导入 `@earendil-works/pi-coding-agent`，0.1.0/0.1.1 因此「插件能勾上、`/feishu` 能开、服务起不来」，现改由 dependencies 自带；同版还修了 `doctor` 在 `node_modules` 下三项恒失败的误报，与 `start --detach` 把崩溃报成成功。db/ssh 修复 `ctx.mode` 不可信：pi-web 从 0.10 起把 `mode` 谎报成 `tui`，db/ssh 的确认框因此在网页里退化成裸 ANSI 面板且无按钮，现改用 `ui.getAllThemes()` 探真伪，非真终端一律退回宿主原生 `confirm()` 渲染同一份 Markdown；feishu 的会话登记随之把 pi-web 记为 `owner=other`，拒绝话术从「请先在终端 /exit」改为「被 pi-web(pid …) 使用」。feishu 另按 pi 1.8.0 / 飞书 SDK 1.77.0 / pi-web 0.21.0 复核修了一批真会出事的缺陷：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB 字节上限、无单实例锁导致消息回两遍，以及 `register-app` 脚本依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）。上一版：feishu **0.1.2**（2026-12-08，修发布阻断——pi 用 `npm install --omit=dev --omit=peer` 装插件，peerDependencies 永远不会被安装，daemon 因此起不来，现由 dependencies 自带……该修法在 0.1.3 被纠正）、feishu **0.1.1**（2026-12-08，按 pi 1.8.0 / 飞书 SDK 1.77 / pi-web 0.21 复核修 13 项：启动窗口丢消息、卡片回调超 3s ack、流式正文按字符截断撞 30KB、无单实例锁导致消息回两遍、`register-app` 依赖已删除包一跑就崩；卡片迁移 2.0 与会话列表两级导航也在此版）、feishu **0.1.0**（2026-12-08，装完在 pi 会话里跑 `/feishu` 走完整个绑定流程：扫码建应用、起 daemon、6 位码绑 owner；含只读回放、分叉、卡片三态、会话所有权仲裁）、db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
 
 ## 📄 许可
 
