@@ -240,6 +240,14 @@ node packages/feishu/bin/pi-feishu.mjs setup
 | `daemon.log` | 运行日志 |
 | `dedupe.log` | 事件去重（覆盖飞书 6 小时重推窗口） |
 
+环境变量（CLI / 向导 / daemon 共用同一套）：
+
+| 变量 | 作用 |
+|---|---|
+| `FEISHU_CONFIG_DIR` | 覆盖配置目录（默认 `~/.pi/agent/feishu`）；多实例/测试/自定义路径都靠它 |
+| `FEISHU_DOMAIN` | `lark` = 走国际版（larksuite.com）；缺省飞书 |
+| `FEISHU_LOG_FILE` | daemon 日志落盘路径（`pi-feishu start` 会自己设成 `daemon.log`） |
+
 `config.json` 常用项：
 
 ```json
