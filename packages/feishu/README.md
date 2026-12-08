@@ -1,6 +1,6 @@
 # @nsyan/feishu
 
-> 在飞书里驱动 [pi](https://github.com/earendilofficial/pi) coding agent：单聊对话、只读回放、分叉、流式卡片。
+> 在飞书里驱动 [pi](https://github.com/earendilofficial/pi) coding agent：单聊对话、只读回放、分叉、卡片三态（处理中/排队中/已完成）。
 
 装完插件后，**在 pi 会话里敲 `/feishu` 就能走完整个绑定流程**——向导会画二维码、把链接显示成可点超链接、并自动打开浏览器。不需要背命令，也不需要开另一个终端。
 
@@ -136,19 +136,30 @@ node <包目录>/scripts/grant-scopes.mjs
 
 ## 在飞书里怎么用
 
-**一个飞书单聊 = 一个 Pi 会话**。直接发文字就是对话，回答以流式卡片推进（工具调用单行列在卡片里）。
+**一个飞书单聊 = 一个 Pi 会话**。直接发文字就是对话，回答按「一条用户消息一张卡」推进：处理中（可停止）→ 已完成（继续/回放/重试），排队中的消息各自一张卡（可清空）。卡片是飞书 Card JSON **2.0**（需客户端 ≥7.20），整卡 patch 刷新，不开 `streaming_mode`。
 
 | 命令 | 作用 |
 |---|---|
 | `/new [路径]` | 新建会话并绑定到这个单聊（不带路径用配置的默认项目） |
-| `/resume [all] [关键词]` | 分页列出历史会话，点击恢复 |
-| `/switch 名称` / `/switch #3` | 切换绑定的会话 |
-| `/name 名称` | 给当前会话命名 |
+| `/resume` | **会话列表**：先选项目（20 项/页，有活跃会话的在前，项目行带 `📌N` 置顶计数），再选会话（20 条/页，置顶会话浮顶标 `📌 置顶`） |
+| `/resume 关键词` | 在项目里搜名称 / 首条 / 项目路径（命中结果内置顶仍浮顶） |
+| `/resume all` | 直接进「最近」跨项目视图 |
+
+置顶状态与 pi-web **同源共享**：只读 `~/.pi/agent/pi-web-session-state.json` 的 `pinnedAt`（owner 是 pi-web，飞书侧不写），在 pi-web 里置顶/取消后，飞书列表下次渲染即生效。
+| `/switch 名称` / `/switch #3` | 切换绑定的会话（`#序号` 对应当前页 20 条） |
+| `/name 名称` | 给当前会话命名（写入会话文件，列表标题立即生效） |
 | `/model` | 切模型 / 思考强度 |
 | `/browse [chat\|full\|thinking]` | 只读回放；卡片里点「从这里继续」可分叉 |
 | `/stop` | 停止当前生成 |
+| `/steer 文本` | 插话（本轮中途插入，不排队） |
+| `/export` | 导出 HTML |
 | `/forget` | 解除绑定（**不动**会话文件，`/resume` 可再打开） |
-| `/help` | 带按钮的命令卡 |
+| `/help` 或 `帮助` | **命令清单**（纯文字） |
+| `菜单` 或 `menu` | **按钮面板**（不背命令也能点） |
+
+`/help` 与 `菜单` 是两件事：前者是命令说明书，后者是操作按钮面板。
+
+输入框左侧的机器人原生菜单（`pnpm --filter @nsyan/feishu bot-menu` 配置一次）把 `/new` `/resume` `/browse` `/model` `/stop` 钉在聊天里，手机/PC 都是原生控件。
 
 绑定关系存在 `~/.pi/agent/feishu/bindings.json`，daemon 重启后自动恢复。
 
@@ -214,7 +225,7 @@ node packages/feishu/bin/pi-feishu.mjs setup
 
 ## 配置与状态文件
 
-全部在 `~/.pi/agent/feishu/`，原子写 + `chmod 0600`：
+全部在 `~/.pi/agent/feishu/`（可用 `FEISHU_CONFIG_DIR` 覆盖；CLI、向导、daemon 现在读同一个开关），原子写 + `chmod 0600`：
 
 | 文件 | 内容 |
 |---|---|
@@ -223,8 +234,9 @@ node packages/feishu/bin/pi-feishu.mjs setup
 | `bind-code.json` | 当前一次性绑定码 + 过期时间 + 失败计数 |
 | `bindings.json` | 飞书 chat ↔ Pi 会话绑定 |
 | `ownership.json` | 会话所有权登记（终端/daemon/pi-web） |
-| `status.json` | daemon 心跳（pid、`wsReady`、`ownerBound`、`lastSeenAt`） |
-| `daemon.pid` | daemon 进程号 |
+| `status.json` | daemon 心跳（pid、`wsReady`、`wsState`、`wsReconnectAttempts`、`ownerBound`、`lastSeenAt`） |
+| `daemon.pid` | daemon 进程号（前台模式也会写，`/feishu status` 与 `stop` 靠它） |
+| `daemon.lock` | 单实例锁：已有 daemon 在跑时，新起的那个会直接退出 |
 | `daemon.log` | 运行日志 |
 | `dedupe.log` | 事件去重（覆盖飞书 6 小时重推窗口） |
 
@@ -281,7 +293,7 @@ pi-feishu logs -n 200
 ## 开发
 
 ```bash
-pnpm --filter @nsyan/feishu test        # 147 项
+pnpm --filter @nsyan/feishu test        # 159 项
 pnpm --filter @nsyan/feishu typecheck
 
 # 单文件

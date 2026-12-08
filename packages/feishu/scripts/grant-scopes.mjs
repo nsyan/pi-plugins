@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { exec } from "node:child_process";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import qrcode from "qrcode-terminal";
+import { printQr } from "./qr.mjs";
 
 const dir = join(homedir(), ".pi", "agent", "feishu");
 const creds = JSON.parse(readFileSync(join(dir, "credentials.json"), "utf8"));
@@ -223,7 +223,7 @@ try {
       console.log("用飞书 App 扫下面的码，或浏览器打开链接（已自动打开）确认权限 diff：");
       console.log(info.url);
       console.log(`（expireIn=${info.expireIn}；过期请重跑）\n`);
-      try { qrcode.generate(info.url, { small: true }, (q) => console.log(q)); } catch {}
+      try { printQr(info.url); } catch {}
       try {
         const open = process.platform === "darwin" ? "open" : process.platform === "linux" ? "xdg-open" : "start";
         exec(`${open} "${info.url}"`, () => {});

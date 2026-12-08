@@ -86,3 +86,42 @@ test("canTakeOver：终端占用按 app=pi 出终端话术；其他 app 出占�
   assert.equal(r2.ok, false);
   assert.match(r2.reason ?? "", /pi-web.*pid/i);
 });
+
+test("isRealTuiHost：区分真 TUI 与谎报 mode=tui 的 pi-web", async () => {
+  const { isRealTuiHost } = await import("../src/pi/ownership");
+  assert.equal(isRealTuiHost({ mode: "rpc", ui: { custom: () => {} } }), false);
+  assert.equal(isRealTuiHost(undefined), false);
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { getAllThemes: () => [{}] } }), false, "没有 custom 走不了自定义组件");
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => [{ name: "system" }] } }), true);
+  // pi-web 0.21.0：mode 报 tui、custom 存在、getAllThemes 恒 []
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => [] } }), false);
+  // 旧宿主没有 getAllThemes → 按 mode 兜底
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {} } }), true);
+  // 探测抛错/返回非数组 → 不误判成 web
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => { throw new Error("x"); } } }), true);
+  assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => undefined } }), true);
+});
+
+test("ownershipForHost：pi-web 会话登记成 owner=other + app=pi-web，不冒充终端", async () => {
+  const { ownershipForHost } = await import("../src/pi/ownership");
+  const realTui = { mode: "tui", ui: { custom: () => {}, getAllThemes: () => [{ name: "system" }] } };
+  assert.deepEqual(ownershipForHost(realTui, () => "pi"), { owner: "tui", mode: "tui", app: "pi" });
+
+  const piWeb = { mode: "tui", ui: { custom: () => {}, getAllThemes: () => [] } };
+  assert.deepEqual(ownershipForHost(piWeb, () => "pi"), { owner: "other", mode: "web", app: "pi-web" });
+
+  // rpc/json/print 压根不登记（index.ts 在 mode!==tui 时提前 return）
+  assert.deepEqual(ownershipForHost({ mode: "rpc" }, () => "pi"), { owner: "other", mode: "web", app: "pi-web" });
+});
+
+test("pi-web 会话被登记后，daemon 的拒绝话术是「被 pi-web 占用」而非「在终端运行」", async () => {
+  const { ownershipForHost } = await import("../src/pi/ownership");
+  const file = tempFile();
+  const reg = new OwnershipRegistry(file, { selfPid: 999999 });
+  const piWeb = { mode: "tui", ui: { custom: () => {}, getAllThemes: () => [] } };
+  reg.register("/s/web.jsonl", { ...ownershipForHost(piWeb, () => "pi"), pid: process.pid });
+  const r = reg.canTakeOver("/s/web.jsonl");
+  assert.equal(r.ok, false);
+  assert.match(r.reason ?? "", /pi-web.*pid/i);
+  assert.doesNotMatch(r.reason ?? "", /正在终端运行/);
+});

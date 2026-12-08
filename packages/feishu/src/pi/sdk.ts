@@ -37,6 +37,11 @@ export interface CreateDaemonSessionOptions {
    * 缺省读 ~/.pi/agent/trust.json（cwd → true 命中放行）；owner 确认卡的「记住」也写这个文件。
    */
   resolveProjectTrust?: (cwd: string) => Promise<boolean>;
+  /**
+   * 扩展抛错/回调异常的出口。不接的话 SDK 会直接丢掉（runner.emitError 只遍历 listener），
+   * daemon 里 db/ssh/MCP 的报错既不入日志也不进 `pi-feishu logs`，排障只能靠猜。
+   */
+  onExtensionError?: (msg: string) => void;
 }
 
 export interface DaemonSession {
@@ -63,7 +68,16 @@ export async function createDaemonSession(opts: CreateDaemonSessionOptions): Pro
     ? SessionManager.open(opts.sessionPath, opts.sessionDir)
     : SessionManager.create(opts.cwd, opts.sessionDir);
   const result = await createAgentSessionFromServices({ services, sessionManager });
-  await result.session.bindExtensions({ uiContext: opts.uiContext, mode: "rpc" });
+  await result.session.bindExtensions({
+    uiContext: opts.uiContext,
+    mode: "rpc",
+    ...(opts.onExtensionError
+      ? {
+          onError: (e: { extensionPath: string; event: string; error: string }) =>
+            opts.onExtensionError?.(`[ext] ${e.extensionPath} ${e.event}: ${e.error}`),
+        }
+      : {}),
+  });
   return { session: result.session, services, sessionManager };
 }
 

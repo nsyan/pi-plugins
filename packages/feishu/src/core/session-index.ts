@@ -108,9 +108,28 @@ function extractText(content: unknown): string {
   return out.join(" ").slice(0, 200);
 }
 
-/** 扫描 sessions 根目录（同步；只在启动/重建时调用，配 §6 的 4.3s 基准） */
-export function scanSessions(sessionsRoot: string): IndexEntry[] {
+/**
+ * 增量扫描缓存：path → (size, mtimeMs, 解析结果)。
+ *
+ * 为什么需要：`parseSessionFile` 要整文件读入解析。本机 1149 个会话 / 1.7 GB 实测 6.3 秒——
+ * 这段耗时是**同步**的，会把事件循环整个摁住（卡片回调 3s、消息 ack 全断）。
+ * 大多数情况下只有 1~2 个文件变了，其余只需 stat 比对，所以缓存把一次全量重扫
+ * 从「读 1.7 GB」降到「stat 1149 次」（毫秒级）。
+ */
+export interface ScanCacheEntry {
+  size: number;
+  mtimeMs: number;
+  entry: IndexEntry;
+}
+export type ScanCache = Map<string, ScanCacheEntry>;
+
+/**
+ * 扫描 sessions 根目录。传 cache 时只重新解析新增/变动的文件（其余命中缓存）。
+ * 同步 API 保持不变：调用方（runtime）负责决定什么时候扫。
+ */
+export function scanSessions(sessionsRoot: string, cache?: ScanCache): IndexEntry[] {
   const out: IndexEntry[] = [];
+  const seen = new Set<string>();
   let dirs: string[];
   try {
     dirs = readdirSync(sessionsRoot);
@@ -128,10 +147,30 @@ export function scanSessions(sessionsRoot: string): IndexEntry[] {
     }
     for (const f of files) {
       if (!f.endsWith(".jsonl")) continue;
-      const entry = parseSessionFile(join(dirPath, f));
-      if (entry) out.push(entry);
+      const path = join(dirPath, f);
+      seen.add(path);
+      let st: { size: number; mtimeMs: number };
+      try {
+        st = statSync(path);
+      } catch {
+        continue;
+      }
+      const hit = cache?.get(path);
+      if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+        out.push(hit.entry);
+        continue;
+      }
+      const entry = parseSessionFile(path);
+      if (entry) {
+        out.push(entry);
+        cache?.set(path, { size: entry.fingerprint.size, mtimeMs: entry.fingerprint.mtimeMs, entry });
+      } else {
+        cache?.delete(path);
+      }
     }
   }
+  // 清掉已删除的文件，缓存不无限增长
+  if (cache) for (const path of cache.keys()) if (!seen.has(path)) cache.delete(path);
   return out;
 }
 
@@ -169,4 +208,14 @@ export function groupByProject(entries: IndexEntry[]): Map<string, IndexEntry[]>
 /** 当前项目下的会话，按修改时间倒序（/resume 默认视图） */
 export function listByCwd(entries: IndexEntry[], cwd: string): IndexEntry[] {
   return entries.filter((e) => e.cwd === cwd).sort((a, b) => (b.modified ?? "").localeCompare(a.modified ?? ""));
+}
+
+/**
+ * 置顶会话浮顶（对齐 pi-web 侧栏「置顶」区）：pinnedAt 倒序在最前，其余保持原相对顺序（入参已按 modified 倒序）。
+ * pinned 为空时原数组原样返回（零开销路径）。id 不在 pinned 里的条目不受影响。
+ */
+export function orderByPinned(entries: IndexEntry[], pinned: Map<string, number>): IndexEntry[] {
+  if (pinned.size === 0) return entries;
+  const tops = entries.filter((e) => pinned.has(e.id)).sort((a, b) => pinned.get(b.id)! - pinned.get(a.id)!);
+  return tops.length ? [...tops, ...entries.filter((e) => !pinned.has(e.id))] : entries;
 }

@@ -59,7 +59,7 @@ export function mergeConfig(raw: unknown): FeishuConfig {
   const r = (raw ?? {}) as Partial<FeishuConfig>;
   return {
     ...DEFAULT_CONFIG,
-    ...pickDefined(r, ["ownerOpenId", "allowedOpenIds", "defaultCwd", "excludeUserExtensions", "maxLiveSessions", "idleDisposeMinutes", "dialogTimeoutMs"]),
+    ...pickDefined(r, ["ownerOpenId", "ownerChatId", "allowedOpenIds", "defaultCwd", "excludeUserExtensions", "maxLiveSessions", "idleDisposeMinutes", "dialogTimeoutMs"]),
     bindCode: { ...DEFAULT_CONFIG.bindCode, ...(r.bindCode ?? {}) },
   };
 }

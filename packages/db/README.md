@@ -285,7 +285,7 @@ v1.3.7 起 pg / mysql / 达梦驱动都设了连接超时，不会再挂到 TCP 
 
 ```bash
 pnpm install
-pnpm --filter @nsyan/db test         # tsx --test + node:test，255 项
+pnpm --filter @nsyan/db test         # tsx --test + node:test，262 项
 pnpm --filter @nsyan/db typecheck    # tsc，0 error
 ```
 

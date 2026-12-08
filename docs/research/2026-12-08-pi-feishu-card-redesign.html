@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi × 飞书 卡片重设计 v3.1（手机优先 / 双端适配）</title>
+<style>
+:root{
+  --bg:#eceef1; --card:#fff; --bd:#e5e6eb; --tx:#1f2329; --tx2:#646a73; --tx3:#8f959e;
+  --blue:#3370ff; --blue50:#eaf1ff; --blue100:#d6e4ff;
+  --green:#34c724; --green50:#e8f8e6;
+  --red:#f54a45; --red50:#ffeded;
+  --yellow:#ff8800; --yellow50:#fff7e6;
+  --grey50:#f5f6f7;
+  --r:8px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.6 -apple-system,"PingFang SC","Hiragino Sans GB",sans-serif}
+.page{max-width:1180px;margin:0 auto;padding:28px 18px 90px}
+h1{font-size:21px;margin:0 0 6px}
+h2{font-size:17px;margin:34px 0 10px;padding-left:10px;border-left:4px solid var(--blue)}
+.meta{color:var(--tx2);font-size:13px}
+.muted{color:var(--tx3)}
+.src{font-size:12px;color:var(--tx2);background:#fff;border:1px solid var(--bd);border-radius:8px;padding:10px 14px;margin:10px 0 4px}
+.src b{color:var(--tx)}
+
+/* ===== 手机框 ===== */
+.frames{display:flex;flex-wrap:wrap;gap:22px;align-items:flex-start}
+.phone{width:390px;background:#f7f8fa;border:1px solid #d0d3d9;border-radius:26px;padding:14px 10px 16px;box-shadow:0 8px 30px rgba(31,35,41,.10)}
+.phone .cap{font-size:12px;color:var(--tx2);text-align:center;margin:2px 0 10px}
+.pc{width:600px;background:#f7f8fa;border:1px solid #d0d3d9;border-radius:14px;padding:16px;box-shadow:0 8px 30px rgba(31,35,41,.10)}
+.pc .cap{font-size:12px;color:var(--tx2);text-align:center;margin:0 0 10px}
+
+/* ===== 飞书卡片模拟 ===== */
+.card{background:var(--card);border-radius:12px;box-shadow:0 1px 4px rgba(31,35,41,.08);overflow:hidden;margin-bottom:14px}
+.ch{display:flex;align-items:center;gap:9px;padding:12px 14px;background:var(--blue50);border-bottom:1px solid #eef2ff}
+.ch.green{background:var(--green50)} .ch.red{background:var(--red50)} .ch.yellow{background:var(--yellow50)} .ch.grey{background:var(--grey50)}
+.ch .ic{width:26px;height:26px;border-radius:7px;background:var(--blue);color:#fff;font-size:13px;display:flex;align-items:center;justify-content:center;flex:none}
+.ch.green .ic{background:var(--green)} .ch.red .ic{background:var(--red)} .ch.yellow .ic{background:var(--yellow)}
+.ch .tt{flex:1;min-width:0}
+.ch b{font-size:15px;display:block;line-height:1.3}
+.ch small{color:var(--tx2);font-size:12px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ch .tags{display:flex;gap:5px;flex:none}
+.tag{font-size:11px;padding:1px 8px;border-radius:4px;white-space:nowrap}
+.tag.b{background:var(--blue100);color:var(--blue)} .tag.g{background:#dff3de;color:#1e8e1e} .tag.y{background:#fff1d6;color:#b26b00} .tag.r{background:#ffdede;color:var(--red)}
+.cb{padding:12px 14px 16px}
+.mk{font-size:13.5px}
+.mk p{margin:0 0 8px}
+.mk .dim{color:var(--tx3);font-size:12.5px}
+.mk .grp{color:var(--tx2);font-size:12px;font-weight:600;letter-spacing:.5px;margin:10px 0 6px}
+.mk .grp:first-child{margin-top:0}
+
+/* 按钮 */
+.btns{display:flex;gap:8px;margin:10px 0 0}
+.btns+.btns{margin-top:8px}
+.btn{flex:1;text-align:center;padding:7px 0;border-radius:6px;font-size:13px;border:1px solid var(--bd);background:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.btn.pri{background:var(--blue);border-color:var(--blue);color:#fff}
+.btn.dgr{background:var(--red);border-color:var(--red);color:#fff}
+.btn.dis{opacity:.45}
+.note{margin-top:10px;padding-top:8px;border-top:1px dashed #eff0f1;color:var(--tx3);font-size:12px}
+
+/* 下拉选择（select_static） */
+.sel{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid var(--bd);border-radius:6px;padding:7px 10px;font-size:13px;margin-bottom:8px;background:#fff}
+.sel .ph{color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .sel .arw{color:var(--tx3);font-size:11px}
+.sel.cur{border-color:var(--blue);background:var(--blue50)}
+
+/* 列表行（interactive_container 描边） */
+.row{display:flex;gap:10px;align-items:center;border:1px solid var(--blue100);background:var(--blue50);border-radius:8px;padding:10px 12px;margin-bottom:8px}
+.row.cur{background:#fff;border-color:#d0d3d9}
+.row .info{flex:1;min-width:0}
+.row b{font-size:13.5px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row small{color:var(--tx3);font-size:12px}
+.row .act{display:flex;gap:6px;flex:none}
+.rbtn{font-size:12px;padding:4px 10px;border-radius:5px;border:1px solid var(--bd);background:#fff;white-space:nowrap}
+.rbtn.pri{background:var(--blue);border-color:var(--blue);color:#fff}
+
+/* overflow（折叠按钮组）模拟 */
+.ovf{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--bd);border-radius:6px;padding:6px 12px;font-size:13px;background:#fff;position:relative}
+.ovf .dots{letter-spacing:2px;color:var(--tx2)}
+.ovf .pop{position:absolute;top:calc(100% + 4px);left:0;background:#fff;border:1px solid var(--bd);border-radius:8px;box-shadow:0 6px 18px rgba(31,35,41,.14);padding:4px 0;z-index:2;min-width:150px;text-align:left}
+.ovf .pop div{padding:5px 14px;font-size:13px;border-bottom:1px solid #f2f3f5}
+.ovf .pop div:last-child{border-bottom:0}
+
+/* 流式光标 */
+.cur{display:inline-block;width:2px;height:13px;background:var(--blue);vertical-align:-2px;margin-left:2px;animation:bl 1s steps(1) infinite}
+@keyframes bl{50%{opacity:0}}
+
+/* 指标块 */
+.kpis{display:flex;gap:8px;margin-bottom:10px}
+.kpi{flex:1;background:var(--grey50);border-radius:8px;padding:9px 6px;text-align:center}
+.kpi b{font-size:16px;display:block}
+.kpi small{color:var(--tx3);font-size:11px}
+
+/* 原生菜单示意 */
+.native{background:#fff;border:1px solid var(--bd);border-radius:12px;padding:12px}
+.inputbar{display:flex;align-items:center;gap:8px;background:var(--grey50);border:1px solid var(--bd);border-radius:20px;padding:8px 14px;color:var(--tx3);font-size:13px}
+.menuicon{display:flex;flex-direction:column;gap:3px;flex:none}
+.menuicon i{width:16px;height:2px;background:var(--tx2);border-radius:2px;display:block}
+.menuicon i:nth-child(2){width:11px}
+.menupop{margin-top:8px;border:1px solid var(--bd);border-radius:10px;overflow:hidden;background:#fff}
+.menupop div{padding:8px 14px;font-size:13px;border-bottom:1px solid #f2f3f5;display:flex;justify-content:space-between}
+.menupop div:last-child{border-bottom:0}
+.menupop span{color:var(--tx3);font-size:11px}
+
+/* 对照表 */
+.legend{background:#fff;border:1px solid var(--bd);border-radius:10px;padding:14px 16px;font-size:13px}
+.legend table{width:100%;border-collapse:collapse}
+.legend td,.legend th{padding:7px 8px;border-bottom:1px solid #f2f3f5;text-align:left;vertical-align:top}
+.legend th{color:var(--tx2);font-weight:600;font-size:12.5px;background:var(--grey50)}
+.legend code{font:12px "SF Mono",Menlo,monospace;background:var(--grey50);padding:1px 5px;border-radius:4px}
+.badge{display:inline-block;font-size:11px;padding:1px 8px;border-radius:4px;background:var(--blue50);color:var(--blue);margin-right:4px}
+</style>
+</head>
+<body>
+<div class="page">
+<h1>Pi × 飞书 · 卡片重设计 v3.1</h1>
+<div class="meta">2026-12-08 · v3.1（同日复核修订，改动见下方「本版订正」）· 手机宽度为主，PC 双端适配 · 依据：Card JSON 2.0 官方文档 + larksuite/cli 的 Card Style Guide（P0–P7，skill 文档，非开放平台规范）+ dsh-feishu-cui / botmux / cybercode / Telegram UX 模式（未附链接，仅作思路参考）<br>⚠ v3.1 起技术断言逐条对照开放平台文档、lark SDK 1.77、pi SDK 0.85.1 与本仓库源码复核；与 1.0 语义不同、或实现上有陷阱的地方用 <b>⚠</b> 标出。示意图是 HTML 模拟，不是真机截图——定稿前需手机 + PC 真机各截一张。不依赖任何低于 7.20 的客户端；原生菜单的「发送文字消息」动作需 ≥7.22。</div>
+
+<div class="src"><b>取长补短来源：</b>
+<b>dsh-feishu-cui</b>（同类插件）：命令零记忆化（全在卡片和菜单里点）、卡片跟状态走（处理中→排队中→已完成三态）、机器人自定义菜单 8 项推荐；
+<b>cybercode</b>：列表行 = 左列信息(weighted) + 右列按钮(auto, 垂直居中)，避免三列布局问题；
+<b>botmux</b>：次要操作 2 列 column_set，手机上标签不折行；
+<b>Telegram 官方 UX</b>：按钮优先于命令、emoji 只用于扫读、当前选择用唯一强指示、能编辑当前消息就不发新消息；
+<b>larksuite/cli Card Style Guide（P0–P7）</b>：header 承载「这是什么」+ icon + subtitle + 标签、唯一最强焦点、块 ≤5、色系 ≤3 邻近色、间距档位 2/4/8/12、<b>flex_mode 慎用 stretch（移动端变形）</b>、次要操作 &gt;3 个改用 overflow。
+</div>
+
+<div class="legend" style="margin-top:12px"><b>本版（v3.1）订正</b> — 逐条对照开放平台文档、lark SDK 1.77、pi SDK 0.85.1 与本仓库源码后改动：
+<table>
+<tr><th>#</th><th>v3 的写法</th><th>v3.1</th></tr>
+<tr><td>1</td><td>行卡用 column_set + background_style「画描边」，不用 interactive_container（整行会响应点击，有歧义）</td><td>column_set 没有边框属性；改用 interactive_container（唯一能画边框的容器），官方明示「容器内有交互组件时优先响应组件」，无歧义（见 P2 / ②）</td></tr>
+<tr><td>2</td><td>按钮行允许 stretch 退化（手机上每按钮一行），示意图却画 2×2</td><td>flex_mode 统一 none，示意图与处方一致；现有 buttonGrid() 用的就是 stretch（见 P7）</td></tr>
+<tr><td>3</td><td>所有按钮带 emoji</td><td>与 build.ts 既有决策和测试冲突；图标改走 button.icon standard_icon，示意图里的 emoji 只是占位（见 ①）</td></tr>
+<tr><td>4</td><td>#10 节流只改 constants.ts</td><td>实际节流是 runtime.ts #schedulePush 的魔法数字 150，常量没被用到（见 ④ / 清单 #10）</td></tr>
+<tr><td>5</td><td>模型卡双下拉 + 「应用」（服务端 pending）</td><td>SDK 回调 12h 去重会让 pending 与 UI 不一致；改各自即时生效（见 ③）</td></tr>
+<tr><td>6</td><td>确认卡 KPI 块（目标表 / 预计影响行 / 剩余时长）</td><td>DialogRequest 只有 title/markdown，db 不算影响行；KPI 降为 P1，需跨包扩展契约（见 ⑤ / 清单 #6）</td></tr>
+<tr><td>7</td><td>「同一条消息变形」三态，未写怎么对接现有 runtime</td><td>补实现要点：现有 runtime 把 followUp 续跑合并进同一张卡，需按 agent_end 分轮（见 ④）</td></tr>
+<tr><td>8</td><td>自留三个未决项：撤回单条 / 已释放事件源 / PC 专属按钮</td><td>定案：首版「清空排队」；占用卡服务端暂存 + 手动重发，不做自动接管；删 PC 专属按钮（单份卡片 JSON 无法按设备显隐）（见 ②④⑤）</td></tr>
+<tr><td>9</td><td>若干小项</td><td>horizontal_spacing:"default" 不在 2.0 枚举；width_mode 取 default；2.0 可交互期 14 天；π 非 standard_icon；「流式卡」改称「处理中卡」；原生菜单需 ≥7.22、可放子菜单；Style Guide 出处是 larksuite/cli skill；实施顺序改为 #9/#10 先在 1.0 上单独发</td></tr>
+</table>
+</div>
+
+<h2>设计原则落地（对照 P0–P7）</h2>
+<div class="legend">
+<table>
+<tr><th>原则</th><th>v3.1 的做法</th></tr>
+<tr><td>结构版本</td><td>全面迁移 <code>schema 2.0</code>。<b>迁移 ≠ 删掉 column_set</b>：<code>body.elements</code> 是垂直流，按钮要并排仍必须包 <code>column_set</code>。<br>要换的地方：<code>note</code> → 普通文本组件 + <code>text_size:"notation"</code> + grey（官方替代方案）；<code>tag:"action"</code> 容器 → 按钮直接进 elements 或 column_set；<code>wide_screen_mode</code> → <code>config.width_mode</code>（示意图 600px 对应 <code>default</code>，不是 <code>fill</code>）；按钮 <code>value</code> → <code>behaviors:[{type:"callback",value}]</code>；<code>buttonGrid()</code> 的 <code>horizontal_spacing:"default"</code> 不在 2.0 字段枚举里（small/medium/large/extra_large/px）——官方普通文本示例里仍出现过 default，稳妥做法是直接省略（默认 8px）；<code>update_multi</code> 只能为 true（patch 接口也要求）。<br>⚠ 2.0 <b>传不支持的属性会直接报错</b>（1.0 是静默忽略），漏一个就是整卡发不出去——上次「2.0 降 1.0」就是沿用了 action / markdown id，不是 2.0 不可用。<br>⚠ 2.0 可交互/可更新时间从 30 天缩到 <b>14 天</b>。</td></tr>
+<tr><td>P1 层级</td><td>header 三件套：title + icon + subtitle（项目/时间语境）+ text_tag_list 状态标签（处理中/排队中/已完成；官方上限 3 个）。⚠ 示意图里的「π」不是 <code>standard_icon</code> 图标库里的图标：要么 <code>custom_icon</code> + <code>img_key</code>（先上传图片），要么把 π 写进 title。</td></tr>
+<tr><td>P2 分组</td><td>列表行用描边卡（blue-100 边 + blue-50 底）做视觉分组，<b>用 <code>interactive_container</code></b>（<code>has_border:true</code> + <code>border_color:"blue-100"</code> + <code>background_style:"blue-50"</code> + <code>corner_radius</code>）——它是唯一能画边框的容器，<code>column_set/column</code> 只有 <code>background_style</code> 底色、没有边框属性。<br><code>behaviors</code> 确为必填，但官方明示「<b>容器内有交互组件时优先响应组件的交互</b>」：点「查看/绑定」只触发按钮，点行空白处才触发容器——容器 behaviors 与「查看」同指一个动作（整行变成查看热区），行内按钮各司其职，没有歧义。</td></tr>
+<tr><td>P3 复杂度</td><td>每卡视觉块 ≤5；主操作 <b>≤4 个</b>（2 列 ×2 行，见 ①），第 5 个起收进 <code>overflow「⋯ 更多」</code></td></tr>
+<tr><td>P7 双端</td><td><b>flex_mode 统一用 <code>none</code></b>（风格指南 P7 的默认建议）：按钮网格 = <code>column_set(none)</code> + 列 <code>weighted</code> + 按钮 <code>width:"fill"</code>，标签 ≤6 字，手机上仍是 2 列；指标/KPI 列同样 <code>none + weighted</code>；列表行用左信息列 <code>weighted</code> + 右按钮列 <code>auto</code>。<br>⚠ <b>不用 stretch</b>：官方语义是「窄屏下每列强制 100%、上下堆叠」，会把 2×2 网格在手机上变成 4 行——v3 曾写「允许 stretch 退化」却画着 2×2，自相矛盾。现有 <code>buttonGrid()</code>（build.ts:208）用的正是 stretch，按此语义它在手机上已是单列「按钮墙」；迁移时真机截图确认。</td></tr>
+<tr><td>交互组件</td><td>会话/模型选择改用 <code>select_static</code> 下拉（一屏放几十项也不挤）；危险操作配 <code>confirm</code> 二次弹窗（title 必填）。<code>select_static</code> 每个 option <b>必须带唯一 <code>value</code></b>（string，必填），回调拿到的是 value 不是显示文本；<code>initial_option</code> 要与选项 text 完全一致才显示当前值。<br><b>回传字段不一致（易踩）</b>：<code>button</code> 走 <code>action.value</code>（object，可用 <code>value.a</code> 分发）；<code>overflow</code> / <code>select_static</code> 的选中值走 <code>action.option</code>（<b>string</b>）。路由必须按 <code>action.tag</code> 分支，否则这些组件点了<b>静默无响应</b>。lark SDK 的 <code>normalizeCardAction</code> 原样透传 tag/option，只改 runtime。<br>⚠ SDK 对卡片回调做 <b>12h 去重</b>，key = tag|name|option|value：同一张卡上重复同一个选择会被吞掉。即时生效时这是无害 no-op；若做「暂存再提交」就会 UI 与实际不一致（见 ③）。</td></tr>
+<tr><td>消息即状态</td><td>借鉴 dsh：<b>一条用户消息一张卡</b>，随生命周期变形——排队中(可清空) → 处理中(可停) → 已完成(带操作)，不再发新卡刷屏。<br><b>用 patch 整卡替换实现，不开 <code>streaming_mode</code></b>：流式模式期间收到卡片回调<b>无法立即更新卡片</b>（「停止」正好是回调），且流式卡不能转发、10 分钟自动关闭；原生打字机还要 cardkit <code>card_id</code>，一张实体只能发一次</td></tr>
+</table>
+</div>
+
+<h2>① 菜单卡（发「菜单」或 /help）—— 手机 390px</h2>
+<div class="frames">
+<div class="phone"><div class="cap">手机宽度 · 390px</div>
+<div class="card">
+  <div class="ch"><div class="ic">π</div><div class="tt"><b>Pi 菜单</b><small>pi-plugins · 已绑定 · 就绪</small></div><div class="tags"><span class="tag g">在线</span></div></div>
+  <div class="cb">
+    <div class="mk"><p><span class="dim">当前会话：</span>guard 风险评估 <span class="dim">· 模型</span> deepseek-v4.1 / high</p></div>
+    <div class="btns"><div class="btn pri">🆕 新建会话</div><div class="btn">📋 会话列表</div></div>
+    <div class="btns"><div class="btn">📖 查看回放</div><div class="btn">🎛 模型/思考</div></div>
+    <div class="btns"><div class="ovf"><span class="dots">⋯ 更多</span></div></div>
+    <div class="note">命名 / 插话点击后直接回复内容即可。</div>
+  </div>
+</div>
+</div>
+<div class="pc"><div class="cap">PC 宽度 · 600px（同卡不变形）</div>
+<div class="card" style="max-width:600px">
+  <div class="ch"><div class="ic">π</div><div class="tt"><b>Pi 菜单</b><small>pi-plugins · 已绑定 · 就绪</small></div><div class="tags"><span class="tag g">在线</span></div></div>
+  <div class="cb">
+    <div class="mk"><p><span class="dim">当前会话：</span>guard 风险评估 <span class="dim">· 模型</span> deepseek-v4.1 / high</p></div>
+    <div class="btns"><div class="btn pri">🆕 新建会话</div><div class="btn">📋 会话列表</div></div>
+    <div class="btns"><div class="btn">📖 查看回放</div><div class="btn">🎛 模型/思考</div></div>
+    <div class="btns"><div class="ovf"><span class="dots">⋯ 更多</span></div></div>
+    <div class="note">命名 / 插话点击后直接回复内容即可。</div>
+  </div>
+</div>
+</div>
+</div>
+<div class="frames"><div class="phone"><div class="cap">overflow（折叠按钮组）展开示意——点击「⋯」弹出，选完自动收起</div>
+<div class="card"><div class="cb">
+  <div class="ovf" style="display:block;padding:8px 12px">
+    <span class="dots" style="display:block;margin-bottom:6px">⋯ 更多</span>
+    <div class="pop" style="position:static;display:block;box-shadow:none;margin-top:4px"><div>命名会话</div><div>插话</div><div>导出 HTML</div><div>停止生成</div><div>解除绑定</div></div>
+  </div>
+  <div class="note">次要操作收进 overflow（风格指南：次要操作 &gt;3 个改 overflow）；手机上是原生弹出层，不占卡片空间。overflow 选项只有 text/value，不带图标。<br>「停止生成」放这里：空闲时没有处理中的卡可停；处理中则用处理中卡上的「停止生成」（见 ④），两处同指一个动作。</div>
+</div></div></div></div>
+<div class="meta" style="margin-top:-6px">变化：9 个按钮 → <b>2 行主按钮（4 个）+ overflow「⋯ 更多」（5 个）</b>，共 9 个、一个不少；文字清单删除；标题行带状态标签。<br>⚠ 不要写成「按钮直接放 elements」：2.0 的 <code>body.elements</code> 是垂直流，直接平铺会变成<b>每个按钮占一整行</b>。并排仍要 <code>column_set</code> 包一层（现有 <code>buttonGrid()</code> 的骨架保留，但 <code>flex_mode</code> 改 none、<code>horizontal_spacing:"default"</code> 删掉、按钮 <code>value</code> 改 <code>behaviors</code>）。<br>⚠ <b>图标不走文字 emoji</b>：build.ts 既有决策（emoji 在飞书里渲染成尺寸不一的小图，是「按钮大小不一」的主因）且有测试断言。示意图里的 emoji 只是<b>图标占位</b>，实现用 2.0 的 <code>button.icon:{tag:"standard_icon",token}</code>（尺寸一致）；图标库没有对应 token 的按钮用纯文字。测试相应改为「text.content 无 emoji 且 icon.tag === standard_icon」。</div>
+
+<h2>② 会话列表卡（/resume 或菜单）—— 行式布局，borrow cybercode</h2>
+<div class="frames">
+<div class="phone"><div class="cap">手机宽度 · 390px</div>
+<div class="card">
+  <div class="ch"><div class="ic">≡</div><div class="tt"><b>恢复会话</b><small>pi-plugins · 12 个</small></div>
+    <div class="tags"><span class="tag b">绑定中：guard 风险评估</span></div></div>
+  <div class="cb">
+    <div class="mk" style="margin-bottom:6px"><span class="dim">项目（41）</span></div>
+    <div class="sel"><span class="ph">pi-plugins</span><span class="arw">▼</span></div>
+    <div class="row">
+      <div class="info"><b>guard 风险评估</b><small>今天 · 7 条 · 绑定中</small></div>
+      <div class="act"><span class="rbtn">查看</span></div>
+    </div>
+    <div class="row">
+      <div class="info"><b>ssh 发布回归清单</b><small>12-05 · 3295 条 · 2 分支</small></div>
+      <div class="act"><span class="rbtn">查看</span><span class="rbtn pri">绑定</span></div>
+    </div>
+    <div class="row">
+      <div class="info"><b>db 方言重构</b><small>12-04 · 412 条 · 已压缩 1</small></div>
+      <div class="act"><span class="rbtn">查看</span><span class="rbtn pri">绑定</span></div>
+    </div>
+    <div class="row">
+      <div class="info"><b>（未命名）</b><small>12-03 · 首条：帮我看下 deploy.ts…</small></div>
+      <div class="act"><span class="rbtn">查看</span><span class="rbtn pri">绑定</span></div>
+    </div>
+    <div class="btns"><div class="btn">‹ 上一页</div><div class="btn">下一页 ›</div></div>
+    <div class="note">「查看」= 只读回放 ·「绑定」= 切换当前对话 · 关键词搜索仍用 /resume 关键词</div>
+  </div>
+</div>
+</div>
+<div class="pc"><div class="cap">PC 宽度 · 600px（行更宽松，meta 不折行）</div>
+<div class="card" style="max-width:600px">
+  <div class="ch"><div class="ic">≡</div><div class="tt"><b>恢复会话</b><small>pi-plugins · 12 个</small></div>
+    <div class="tags"><span class="tag b">绑定中：guard 风险评估</span></div></div>
+  <div class="cb">
+    <div class="mk" style="margin-bottom:6px"><span class="dim">项目（41）</span></div>
+    <div class="sel"><span class="ph">pi-plugins</span><span class="arw">▼</span></div>
+    <div class="row">
+      <div class="info"><b>guard 风险评估</b><small>今天 12:06 · 7 条 · 绑定中</small></div>
+      <div class="act"><span class="rbtn">查看</span></div>
+    </div>
+    <div class="row">
+      <div class="info"><b>ssh 发布回归清单</b><small>12-05 18:20 · 3295 条 · 2 分支 · 1 压缩</small></div>
+      <div class="act"><span class="rbtn">查看</span><span class="rbtn pri">绑定</span></div>
+    </div>
+    <div class="btns"><div class="btn">‹ 上一页</div><div class="btn">下一页 ›</div></div>
+  </div>
+</div>
+</div>
+</div>
+<div class="meta" style="margin-top:-6px">变化：borrow <b>cybercode picker 行模式</b>（左列 weighted 信息 / 右列 auto 按钮，垂直居中——官方建议的两列法，手机不折行）；项目切换改 <b>select_static 下拉</b>（41 个项目一屏放下）；行用描边卡区分「绑定中」状态；每行直接给「绑定」按钮（消灭 /switch #序号 文本）。<br>两端完全一致：header 均带「绑定中」tag，底部统一两按钮。v3 曾让「全部项目（41）」只在 PC 显示——<b>单份卡片 JSON 无法按设备显隐元素</b>（2.0 的 <code>config.style</code> 只能按设备改字号/颜色），该分叉不可实现，已删；「全部项目」由下拉承担。<br>⚠ <b>下拉不能做成左右分栏</b>：<code>select_static</code> 内部只能显示一段 <code>initial_option</code>/<code>placeholder</code> 文本，没有右侧独立箭头文字。所以「项目（41）」做成外部 label，下拉里只放当前值。<br>⚠ <b>行卡用 <code>interactive_container</code></b>（has_border + blue-100 边 + blue-50 底）：<code>column_set</code> 没有边框属性，画不出示意图的描边。官方明示「容器内有交互组件时优先响应组件的交互」，点「查看/绑定」不会触发容器；容器 <code>behaviors</code> 与「查看」同指一个动作，等于把整行变成查看热区。</div>
+
+<h2>③ 模型 / 思考卡 —— select_static 下拉替代按钮墙</h2>
+<div class="frames">
+<div class="phone"><div class="cap">手机宽度 · 390px</div>
+<div class="card">
+  <div class="ch"><div class="ic">🎛</div><div class="tt"><b>模型与思考</b><small>当前：deepseek-v4.1 / high</small></div><div class="tags"><span class="tag b">下一轮生效</span></div></div>
+  <div class="cb">
+    <div class="mk" style="margin-bottom:6px"><span class="dim">模型</span></div>
+    <div class="sel cur"><span class="ph">trae-cn/deepseek-v4.1-flash-max</span><span class="arw">▼</span></div>
+    <div class="mk" style="margin-bottom:6px"><span class="dim">思考强度</span></div>
+    <div class="sel cur"><span class="ph">high</span><span class="arw">▼</span></div>
+    <div class="note"><b>选择即生效</b>（无「应用」按钮）：每次选择立即写入会话并 patch header 副标题与下拉初始值；写入会话原生条目，/browse 回放显示横幅。下拉可容纳全部可用模型（不再截断 10 个）。<br>「当前值」不在下拉里写「模型：xxx ✓」——label 放外面，下拉里只放值（<code>initial_option</code> 无法左右分栏，也不能带独立 ✓；且 <code>initial_option</code> 必须与选项 text 完全一致）。</div>
+  </div>
+</div>
+</div>
+</div>
+<div class="meta" style="margin-top:-6px">变化：模型从「一排按钮截断 10 个」改为 <b>select_static 下拉</b>（选项无上限、手机单指选择）；当前值在 header 副标题与下拉初始值双重标示（Telegram「当前选择唯一强指示」原则）。<br>⚠ <b>不做「暂存 + 应用」</b>：v3 曾选服务端 pending，但 lark SDK 对回调做 12h 去重（key 含 option），同一张卡上 A→B→A 选回 A 会被吞掉，pending 停在 B、UI 显示 A；daemon 重启后 pending 也会丢。改为<b>两个下拉各自即时生效</b>（现有 <code>#setModel</code> 本就支持单独切模型/强度），每次选择后 patch 整卡刷新副标题与 <code>initial_option</code>。</div>
+
+<h2>④ 消息生命周期三态（borrow dsh：一条用户消息一张卡，随状态变形不刷屏）</h2>
+<div class="frames">
+<div class="phone"><div class="cap">聊天时间线示意：A 卡处理中 → 用户又发一条，B 卡排队中 → A 轮结束后 A 卡已完成；B 轮到时再由排队卡变成处理中</div>
+<div class="card">
+  <div class="ch"><div class="ic">π</div><div class="tt"><b>Pi</b><small>pi-plugins</small></div><div class="tags"><span class="tag b">处理中</span></div></div>
+  <div class="cb">
+    <div class="mk"><p>我先读 policy.ts 和调用方，再给结论。已定位到 guard 入口<span class="cur"></span></p></div>
+    <div class="btns"><div class="btn dgr">⏹ 停止生成</div></div>
+  </div>
+</div>
+<div class="card" style="margin-top:10px">
+  <div class="ch yellow"><div class="ic">π</div><div class="tt"><b>Pi</b><small>pi-plugins</small></div><div class="tags"><span class="tag y">排队中 · 第 2 条</span></div></div>
+  <div class="cb"><div class="mk"><p>「再看一下 guard.ts」<span class="dim">— 上一轮结束后自动发送</span></p></div>
+  <div class="btns"><div class="btn">清空排队</div></div>
+  <div class="note" style="border-top:1px dashed #eff0f1">定案：首版做「清空排队」——pi SDK 没有撤回单条的 API，<code>AgentSession</code> 只有 <code>clearQueue()</code>（返回 <code>{steering, followUp}</code> 全量并清空，会连插话一起清），一步到位、语义诚实。「撤回单条」需 clearQueue 后按序重新 <code>followUp()/steer()</code> 入队，另排期。「第 N 条」取 <code>getFollowUpMessages().length</code>；点「清空」前弹 confirm（会连插话一起清）。</div></div>
+</div>
+<div class="card" style="margin-top:10px">
+  <div class="ch green"><div class="ic">π</div><div class="tt"><b>Pi</b><small>pi-plugins · 6.2s · 2 次工具</small></div><div class="tags"><span class="tag g">已完成</span></div></div>
+  <div class="cb">
+    <div class="mk"><p><b>guard 风险摘要</b></p><p>· 策略判定只看首词，<code>EXPLAIN ANALYZE DELETE</code> 会直执行<br>· 只读开关与连接级只读是两条路径<br>· 拒绝路径无审计行</p></div>
+    <div class="btns"><div class="btn pri">继续</div><div class="btn">回放</div><div class="btn">从这里重试</div></div>
+    <div class="btns"><div class="ovf"><span class="dots">⋯ 更多</span><div class="pop"><div>导出 HTML</div><div>命名会话</div><div>解除绑定</div></div></div></div>
+  </div>
+</div>
+</div>
+</div>
+<div class="meta" style="margin-top:-6px">变化：borrow dsh 三态语义——「排队中」（followUp 可视化 + 清空排队）→「处理中」（patch 整卡替换推进正文 + 红色停止）→「已完成」（操作按钮 + overflow 收纳次要操作）。<b>本期已落</b>：处理中 / 已完成两态的卡片；排队卡 <code>buildQueuedCard</code> 已备好，但轮次切换（#5）还没接。超 30KB 截断 → 引导回放（不变）。<br><b>实现要点（v3 漏写）</b>：现有 runtime 把 followUp 续跑<b>合并进同一张卡</b>——<code>agent_settled</code> 后 1.2s 内出现新 <code>message_update</code> 就取消收尾，正文 <code>s.text</code> 跨轮累加（runtime.ts:333-339）。要做成「一条用户消息一张卡」必须：① 用 <code>host.prompt()</code> 已返回的 <code>{status:"queued"}</code> 触发排队卡并记下 messageId；② 以 <code>agent_end</code>/<code>message_end</code> 划分轮次，新一轮开始时把 active 卡切到队首消息的卡并清空正文；③ 排队卡轮到时 patch 成「处理中」，前一张卡收尾成「已完成」。<br>⚠ <b>不开 <code>streaming_mode</code></b>：① 流式模式期间服务端收到卡片回调<b>无法立即更新卡片</b>，而「停止」正是回调；② 流式卡<b>不能转发</b>、10 分钟自动关闭；③ 原生打字机必须 cardkit <code>card_id</code>，一张实体只能发一次。<br>⚠ <b>节流改 ≥200ms</b>：<code>im.v1.message.patch</code> 单条消息限 <b>5 QPS</b>（官方原文），150ms 是 6.67 QPS，超限撞 <code>230020</code>「当前操作触发限频」。注意实际节流值是 <b>runtime.ts <code>#schedulePush</code> 里的魔法数字 150</b>；<code>constants.ts</code> 的 <code>STREAM_MIN_INTERVAL_MS</code> 只被 transport 的 <code>streamThrottleMs</code>（SDK CardKit 流式器，本仓库不走）引用——要改 runtime 并让它引用常量，顺手把 constants 注释里的「10 次/秒」（那是 CardKit 的限制）改掉。</div>
+
+<h2>⑤ 确认卡 / 占用卡（保留结构，按 P6 补语义色与 confirm 弹窗）</h2>
+<div class="frames">
+<div class="phone"><div class="cap">db 写操作确认（红 header + red-50 块 + confirm 二次弹窗）</div>
+<div class="card">
+  <div class="ch red"><div class="ic">!</div><div class="tt"><b>SQL 执行确认 · @nsyan/db</b><small>江宁一次查[MySQL] · dev</small></div><div class="tags"><span class="tag r">写操作</span></div></div>
+  <div class="cb">
+    <div style="background:var(--red50);border-radius:8px;padding:10px 12px;margin-bottom:8px">
+      <div class="mk"><code>UPDATE jnycc.job_log SET status=2 WHERE status=1 AND created_at &lt; now()-'30 day'</code></div>
+    </div>
+    <div class="kpis"><div class="kpi"><b>12,400</b><small>预计影响行</small></div><div class="kpi"><b>jnycc.job_log</b><small>目标表</small></div><div class="kpi"><b>10 分钟</b><small>有效时长</small></div></div>
+    <div class="btns"><div class="btn dgr">✓ 执行</div><div class="btn">取消</div></div>
+    <div class="note">仅 owner 可操作 · 10 分钟无操作按取消（<code>config.dialogTimeoutMs</code> 默认值）· 点「执行」后卡片就地变成「再确认一次」（卡内二次确认）。<b>不用 <code>button.confirm</code></b>：官方字段说明写明它只在表单内「提交属性」按钮上生效，普通回调按钮配了不弹，会变成点了没反应。<br>KPI 不写具体时刻（「10:04 截止」会过期），只写固定的「有效时长」；静态卡上的倒计时同样会过期。<br>⚠ KPI 块是 <b>P1</b>：<code>DialogRequest</code> 只有 title/markdown/options，db 侧只传 <code>ctx.ui.confirm(title, markdown)</code>，也不计算「预计影响行」——需要 db/ssh → <code>ui-context.ts</code> → <code>dialogs.ts</code> 增加结构化字段。本期只落 red-50 块 + confirm + 有效时长。</div>
+  </div>
+</div>
+<div class="card" style="margin-top:10px">
+  <div class="ch red"><div class="ic">🔒</div><div class="tt"><b>会话被占用，未发送</b><small>owner = 终端 pi · pid 44712</small></div><div class="tags"><span class="tag r">占用中</span></div></div>
+  <div class="cb">
+    <div class="mk"><p>「继续跑一遍回归」<span class="dim">— 这条消息没有发送</span></p></div>
+    <div class="btns"><div class="btn">👁 只读查看该会话</div><div class="btn pri">🔁 重发这条</div></div>
+    <div class="note">定案（<b>#12，本期未落</b>）：用户刚打的文本<b>服务端暂存</b>（chatId → text，带 TTL；不放按钮 value，长文本会撑爆 30KB），「重发这条」为手动按钮——点时重新走 precheck，占用已释放就发，否则再回占用卡。本期卡上只有「只读查看该会话」。<br><b>不做</b>「终端 /exit 后自动显示已释放 / 自动接管」：ownership 变化没有事件源，只能轮询或 <code>fs.watch</code>，本期不承诺；下一条消息本来就会自动接管（precheck 路径，不排队）。</div>
+  </div>
+</div>
+</div>
+</div>
+
+<h2>⑥ 机器人原生菜单（零卡片、双端原生控件）—— 后台配置一次即可</h2>
+<div class="frames">
+<div class="phone"><div class="cap">输入框左侧「菜单」按钮（应用后台：机器人 → 自定义菜单）</div>
+<div class="native">
+  <div class="menupop" style="margin:0 0 10px">
+    <div>🆕 新建会话 <span>/new</span></div>
+    <div>📋 会话列表 <span>/resume</span></div>
+    <div>📖 查看回放 <span>/browse</span></div>
+    <div>🎛 模型 / 思考 <span>/model</span></div>
+    <div>⏹ 停止生成 <span>/stop</span></div>
+  </div>
+  <div class="inputbar"><div class="menuicon"><i></i><i></i><i></i></div> 发送消息… <span style="margin-left:auto;color:var(--blue)">发送</span></div>
+  <div class="note" style="border:0;padding-top:8px">点菜单图标 → 弹出预设命令 → 点击即发送对应文本（native 控件，手机/PC 一致，不占卡片；菜单名里的 emoji 由客户端原生渲染，不存在卡片里尺寸不一的问题）。<br>⚠ <b>数量限制（官方指南）</b>：悬浮菜单最多 <b>5 个主菜单 × 每个最多 10 个子菜单</b>，可切换菜单 3 × 5；API 层 <code>bot_menu_items</code> 的校验区间未在官方页面核实，以实测为准。「❓ 帮助」不必删，放进「会话」子菜单即可。<br>⚠ <b>版本</b>：悬浮菜单需客户端 <b>≥7.22</b>，「发送文字消息」动作同样仅 7.22+，低于此版本的客户端不展示。<br>⚠ <b>权限不全在</b>：<code>application:bot.menu:write</code> 只在 <code>scripts/grant-scopes.mjs</code> 的 <code>TENANT_SCOPES</code> 里；<code>src/setup/register-app.ts</code> 的 <code>MINIMAL_TENANT_SCOPES</code> 只有 3 项——扫码新建的应用会 403。两处要同步。lark SDK 1.77 没有 bot_menu 封装（只有 bot/v3/info），走 rawClient。</div>
+</div>
+</div>
+</div>
+
+<div class="legend" style="margin-top:12px"><b>本期落地（2026-12-08，代码已改）</b>
+<table>
+<tr><th>项</th><th>状态</th></tr>
+<tr><td>#1 2.0 迁移 + 结构 lint</td><td>✅ <code>src/cards/build.ts</code> 全面 2.0；<code>test/cards.test.ts</code> 重写为 15 条（含 2.0 结构 lint，先自测 lint 能抓 1.0 卡片）</td></tr>
+<tr><td>#2 菜单卡</td><td>✅ 4 主按钮（2×2，none+weighted）+ overflow 5 项 + 状态块 + 在线/未绑定标签；<code>#menuState()</code> 注入会话/模型/流式态</td></tr>
+<tr><td>#3 列表卡</td><td>✅ 行 = <code>interactive_container</code>（描边 + 整行=查看）+ 左 weighted / 右 auto；项目改 <code>select_static</code>；每行「绑定」；翻页带回项目；无 PC 专属按钮</td></tr>
+<tr><td>#4 模型卡</td><td>✅ 双 <code>select_static</code> 即时生效，选后 patch 同一张卡；无「应用」、无 pending</td></tr>
+<tr><td>#6 确认卡</td><td>✅ red header + red-50 块 + 卡内二次确认 + 有效时长；KPI 块仍为 P1</td></tr>
+<tr><td>#9 回调路由</td><td>✅ <code>#onCardAction</code> 按 <code>action.tag</code> 分支：button→value，overflow/select_static→option（<code>cmd:*</code> / <code>m:*</code> / <code>l:*</code> / <code>p:*</code>）</td></tr>
+<tr><td>#10 节流</td><td>✅ <code>STREAM_MIN_INTERVAL_MS</code> → <code>CARD_PATCH_MIN_INTERVAL_MS=200</code>，<code>#schedulePush</code> 改用常量，注释改为 patch 的 5 QPS</td></tr>
+<tr><td>#5 消息三态</td><td>✅ 排队卡账本 <code>core/card-queue.ts</code> + 按 user 消息落地提升（不用 turn 边界）+ 清空排队 + abort/settle 兜底取消</td></tr>
+<tr><td>#7 日志降噪 + 断线通知</td><td>✅ <code>core/log-throttle.ts</code>（同日志窗口内一行 + 重复汇总，退出 flush）+ <code>core/link-notice.ts</code>（抖动合并 / 长时间未恢复补发 / 恢复闭环）</td></tr>
+<tr><td>#8 机器人原生菜单</td><td>✅ <code>scripts/configure-bot-menu.mjs</code>（<code>bot-menu</code> / <code>--dry-run</code>）+ <code>MINIMAL_TENANT_SCOPES</code> 补 <code>application:bot.menu:write</code>；菜单名即命令（<code>send_message</code> 发的是菜单名）</td></tr>
+<tr><td>#12 占用卡暂存重发</td><td>✅ <code>core/pending-send.ts</code> 暂存 30 分钟 + 「重发这条」；取出即删、过期提示重发</td></tr>
+</table>
+<div class="muted" style="margin-top:8px">验证方式（AGENTS.md：会话里的工具跑的是已安装包，不能用它验证刚改的源码）：<code>npx tsc -p tsconfig.typecheck.json</code> 通过；<code>npx tsx --test test/**/*.test.ts</code> 194 条全过；另用 tsx 直接驱动本地 <code>src/cards/build.ts</code> 导出 8 张卡的 JSON，逐条检查 0 违规（组件数、30KB、枚举值、回调形状）。<b>真机渲染仍未验证</b>：需要发版 → 重装 → <code>/reload</code> 后手机 + PC 各截一张。</div>
+</div>
+
+<h2>改动清单 → 代码实现映射</h2>
+<div class="legend">
+<table>
+<tr><th>#</th><th>改动</th><th>涉及</th></tr>
+<tr><td>1</td><td>卡片迁移 schema 2.0：<code>note</code>→普通文本+notation、<code>tag:"action"</code>→按钮直出/column_set、<code>wide_screen_mode</code>→<code>width_mode:"default"</code>、<code>value</code>→<code>behaviors</code>、<code>flex_mode</code>→none、删 <code>horizontal_spacing:"default"</code>；<b>并排按钮仍用 column_set</b>；按钮图标走 <code>icon.standard_icon</code>，文字不放 emoji</td><td>cards/build.ts + test/cards.test.ts（7 个用例全断言 1.0 结构，需重写）+ <b>新增 2.0 结构 lint 测试</b>：拒绝 schema 1.0 / tag:action / note / wide_screen_mode / 按钮 value / horizontal_spacing:default（AGENTS.md：测试要覆盖真实结构）</td></tr>
+<tr><td>2</td><td>菜单卡：4 主按钮（2 行）+ overflow（5 项，含停止生成）；状态块（当前会话/模型/绑定）</td><td>buildMenuCard + runtime 状态注入</td></tr>
+<tr><td>3</td><td>列表卡：行 = <code>interactive_container</code> 描边（has_border + blue-100/blue-50，behaviors=查看）内嵌 column_set（左 weighted 信息 / 右 auto「绑定」）+ select_static 项目切换（消灭 /switch 文本）；两端同一份卡，无 PC 专属按钮</td><td>#showResumeListTo</td></tr>
+<tr><td>4</td><td>模型卡：双 select_static <b>各自即时生效</b>（无「应用」、无 pending），选后 patch 整卡刷新副标题与 initial_option；option 带唯一 value</td><td>#showModelCardTo / #setModel / #onCardAction</td></tr>
+<tr><td>5</td><td>消息三态，<b>一条用户消息一张卡</b>：排队中（可清空）/ 处理中（patch 整卡替换，<b>不开 streaming_mode</b>）/ 已完成（overflow 收纳）。需改轮次模型：按 agent_end 分轮、active 卡随队首消息切换、正文按轮清零（见 ④ 实现要点）</td><td><b>runtime.ts</b>（<code>#prompt</code>/<code>#schedulePush</code>/<code>#finishStream</code>/<code>#onSessionEvent</code>）+ pi/session-host.ts（用 <code>prompt()</code> 返回的 queued）。⚠ 无 <code>stream.ts</code> 这个文件</td></tr>
+<tr><td>6</td><td>确认卡：red-50 块 + <b>卡内二次确认</b>（dialog_ok → 就地把卡 patch 成确认页 → dialog_ok2）+ 有效时长（本期）；KPI 块（目标表 / 影响行）<b>P1</b>，依赖 DialogRequest 增加结构化字段（db/ssh → ui-context.ts → dialogs.ts）</td><td>buildDialogCard；（P1）core/dialogs.ts + pi/ui-context.ts + db/ssh 的 confirm 调用</td></tr>
+<tr><td>7</td><td>日志降噪（ENOTFOUND 限频）+ 断线/恢复通知卡</td><td>daemon.ts log() + transport on 状态</td></tr>
+<tr><td>8</td><td>机器人原生菜单（悬浮菜单 ≤5 主菜单 × ≤10 子菜单，客户端 ≥7.22；走 rawClient 调 bot/v3/bot_menu，SDK 1.77 无封装）</td><td>scripts/configure-bot-menu.mjs（新增）+ register-app.ts 补 scope</td></tr>
+<tr><td>9</td><td><b>回调路由分支</b>：<code>overflow</code>/<code>select_static</code> 的选中值在 <code>action.option</code>（string），<code>button</code> 在 <code>action.value</code>（object）。不按 <code>action.tag</code> 分支→下拉与「⋯ 更多」全部静默无响应。lark SDK 的 <code>normalizeCardAction</code> 已透传 tag/option，只改 runtime</td><td>runtime.ts <code>#onCardAction</code></td></tr>
+<tr><td>10</td><td><b>节流改 ≥200ms</b>：patch 单条消息 5 QPS，现 150ms 为 6.67 QPS（撞 230020）。实际节流是 runtime 里的魔法数字 150，常量只被 transport 引用——两处一起改，runtime 引用常量，constants 注释改引 patch 的 5 QPS</td><td>runtime.ts <code>#schedulePush</code> + core/constants.ts（transport.ts 的 streamThrottleMs 跟随）</td></tr>
+<tr><td>11</td><td><b>200 元素守卫</b>：2.0 单卡上限 200 元素/组件；列表卡满页逼近上限</td><td>cards/build.ts + constants.ts</td></tr>
+<tr><td>12</td><td>占用卡：服务端暂存未发送文本（chatId → text，TTL）+ 手动「重发这条」；不做「已释放」展示与自动接管（无事件源）</td><td>#sendBusyCard / #prompt 的 busy 分支 + core/bindings.ts</td></tr>
+</table>
+</div>
+
+<div class="meta" style="margin-top:14px"><b>状态：全部落地</b>（#1–#12，2026-12-08）。实施顺序按原计划分了三步：① #9 + #10 先在 1.0 上修正确性（回调按 tag 分支、节流 ≥200ms）；② #1 2.0 迁移 + 结构 lint + #2/#3/#4 布局 + #6 本期部分；③ #5 消息三态 + #7 日志降噪/断线通知 + #8 原生菜单 + #12 占用卡暂存重发。<br><b>仍需人工完成的两件事</b>：① 发版 → 重装 → <code>/reload</code> 后手机 + PC 各截一张真机图（结构 lint 只能证明 JSON 合法，证明不了观感）；② <code>pnpm --filter @nsyan/feishu bot-menu</code> 需要应用已开通 <code>application:bot.menu:write</code> 并发布，否则 403（脚本会打印具体错误码与处理建议）。</div>
+</div>
+</body>
+</html>

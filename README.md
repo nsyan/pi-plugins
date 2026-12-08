@@ -69,9 +69,9 @@ pnpm install                              # 安装 workspace 依赖
 pnpm test                                 # 运行全部包的测试
 
 # 单包
-pnpm --filter @nsyan/db  test             # 255 项
-pnpm --filter @nsyan/feishu test          # 156 项
-pnpm --filter @nsyan/ssh test             # 264 项
+pnpm --filter @nsyan/db  test             # 262 项
+pnpm --filter @nsyan/feishu test          # 196 项
+pnpm --filter @nsyan/ssh test             # 285 项
 pnpm --filter @nsyan/db  typecheck
 pnpm --filter @nsyan/feishu typecheck
 pnpm --filter @nsyan/ssh typecheck
@@ -86,7 +86,7 @@ pnpm --filter @nsyan/ssh typecheck
 
 ## 📜 更新记录
 
-见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
+见 [CHANGELOG.md](./CHANGELOG.md)。当前版本：db **1.3.9**、ssh **0.1.8**、feishu **0.1.0**（2026-12-08，三包同步修复 `ctx.mode` 不可信：pi-web 从 0.10 起把 `mode` 谎报成 `tui`，db/ssh 的确认框因此在网页里退化成裸 ANSI 面板且无按钮，现改用 `ui.getAllThemes()` 探真伪，非真终端一律退回宿主原生 `confirm()` 渲染同一份 Markdown；feishu 的会话登记随之把 pi-web 记为 `owner=other`，拒绝话术从「请先在终端 /exit」改为「被 pi-web(pid …) 使用」）。上一版：db **1.3.8**（2026-11-19，读写判定改为白名单，只读模式真正拦住 `COPY`/`GRANT`/`SET`/`VACUUM`/`DO`/`EXPLAIN ANALYZE` 等此前漏判的写语句；生产连接写审计改为先落盘再执行；配置改原子写且损坏不再静默当成空列表）、ssh **0.1.7**（2026-12-03，命令分级改按命令位解析，修复 `ls /srv/unlink`、`grep -c shred` 这类文件名/参数位被误判为破坏性；`bash -c` 与 `$()` 内的嵌入命令仍照扫不漏判；断线退出码归一化为 `null` 并新增 `connLost` 区分断线与超时；`ssh_put`/`ssh_get` 进度节流从「时间+增量」改为仅按时间，`ssh_get` 补上下载进度）。
 
 ## 📄 许可
 

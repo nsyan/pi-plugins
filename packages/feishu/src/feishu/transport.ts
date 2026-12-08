@@ -11,7 +11,6 @@
  * chatQueue/batch 关闭：保持「1 条消息 = 1 轮 prompt」的 followUp 语义，不做碎句合并。
  */
 import { createLarkChannel, type LarkChannel, type LarkChannelOptions, LoggerLevel } from "@larksuiteoapi/node-sdk";
-import { STREAM_MIN_INTERVAL_MS } from "../core/constants.js";
 
 export type { LarkChannel };
 
@@ -19,6 +18,8 @@ export interface TransportOptions {
   appId: string;
   appSecret: string;
   loggerLevel?: LoggerLevel;
+  /** Lark 国际版传 Domain.Lark；缺省飞书 */
+  domain?: LarkChannelOptions["domain"];
 }
 
 export function createTransport(opts: TransportOptions): LarkChannel {
@@ -27,9 +28,14 @@ export function createTransport(opts: TransportOptions): LarkChannel {
     appSecret: opts.appSecret,
     transport: "websocket",
     loggerLevel: opts.loggerLevel ?? LoggerLevel.warn,
+    ...(opts.domain ? { domain: opts.domain } : {}),
+    // 不设的话握手可以永久挂着（官方：“no timeout is enforced … can hang indefinitely
+    // on stuck DNS / proxy / NAT paths”），而 daemon 要等 connect() 返回才继续，
+    // 结果是进程看起来活着、实际一条事件也没接。
+    handshakeTimeoutMs: 15_000,
     safety: {
+      // 关队列：保证「1 条消息 = 1 轮 prompt」的 followUp 语义（也意味着 batch 配置不生效）
       chatQueue: { enabled: false },
-      batch: { text: { delayMs: 0 } },
     },
     policy: {
       dmMode: "open",
@@ -37,7 +43,9 @@ export function createTransport(opts: TransportOptions): LarkChannel {
       requireMention: true,
     },
     outbound: {
-      streamThrottleMs: STREAM_MIN_INTERVAL_MS,
+      // ⚠ 这里**不要**再加 streamThrottleMs：它只影响 SDK 的 channel.stream()，
+      // 而本仓库走的是 updateCard（im.v1.message.patch）整卡替换，节流在 runtime 的
+      // #schedulePush 里（CARD_PATCH_MIN_INTERVAL_MS）。以前放这里是一份死配置。
       ssrfGuard: true,
     },
   };

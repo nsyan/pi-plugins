@@ -4,8 +4,75 @@
 
 ## [Unreleased]
 
-> 以下改动已提交进仓库，但**尚未升版本、也未发布到 npm**（npm 上 db 仍为 `1.3.8`、ssh 仍为 `0.1.7`，feishu 尚未发布）。
-> 装的是 npm 版本时用不到这些行为，需等下一次发版。
+> 未发布（本次为复核修复，**版本号未动**，等指示再升）。最近一次发版：db `1.3.9` / ssh `0.1.8` / feishu `0.1.0`（2026-12-08）。
+
+### Fixed（packages/feishu）—— 按最新 pi 1.8.0 / SDK 1.77 / pi-web 0.21 复核修复（13 项）
+
+- **启动窗口丢消息**：`daemon` 以前是 `channel.connect()` → `runtime.start()`（其中含全量索引扫描，本机 1149 会话实测 6.3s）→ 最后才 `channel.on(...)`；而 SDK 在没有 handler 时仍会把消息写进 SeenCache（`lib/index.js` pushMessage → finally），等于这段窗口的消息被静默吃掉且飞书不再重推。现在 `runtime.start()` 第一件事就是接事件，daemon 改为先 start 再 connect
+- **卡片回调超时**：SDK 的 `safety.pushAction` 是 **await handler 之后**才回响应帧，而回调里有整轮 `session.prompt()`（「继续」/「重发」）和最长 10 分钟的对话框 → 飞书 3s ack 预算必超。`cardAction` handler 改为立刻返回、重活丢后台；`#onMessage` 的「transport 已即时 ack」注释同步订正
+- **重复点击被静默丢弃**：SDK 对卡片回调按 `(messageId, openId, tag|name|option|value)` 去重 **12 小时**，同一张卡上的「上一页」「返回项目」、「进入」同一项目行、重选同一个模型，第二次点都没反应。按钮回调值统一加 nonce（`cards/build.ts` 的 `cbNonce`），路由不受影响
+- **流式正文按字符截断（中文必炸）**：`STREAM_BODY_BUDGET_BYTES` 是 28K **字节**预算，代码却用 `String.length/slice`（UTF-16 码元）比较 —— 28K 中文字符 ≈ 84KB，patch 必然超 30KB 上限且失败被 `.catch(()=>{})` 吞掉。新增 `core/text.ts` 的 `truncateBytes`（按 UTF-8 字节、不切断代理对），patch 失败首次必记日志
+- **索引只建一次**：`INDEX_DEBOUNCE_MS`/`FINGERPRINT_QUIET_MS` 一直是死常量（声明了 fs.watch 增量却没实现），daemon 长跑期间终端/pi-web 新建的会话在 `/resume` 里永远看不到。`scanSessions` 支持增量缓存（未变动文件只 stat），`/resume` 前刷新；`/name` 不再全量重扫
+- **单实例**：前台模式不写 pid 文件，`/feishu start` 会再起一个 daemon（两个进程各有自己的去重表 → 同一条消息被回两遍）。新增 `core/instance-lock.ts`（`daemon.lock`，O_EXCL + pid 判活 + 崩溃残留接管），前台模式也写 `daemon.pid`
+- **`status.json` 撒谎**：SDK 在握手成功后会把 `onError` 吞掉（`connectWebSocket` 里 `if (settled) return`），WS 永久放弃重连时状态仍是 `wsReady:true`。心跳改为读 `getConnectionStatus()`，连续两拍 `failed` 就退出交给 supervisor 重启；同时补 `handshakeTimeoutMs: 15s`（官方：不设可永久挂起）
+- **`FEISHU_CONFIG_DIR` 只在 daemon 生效**：`bin/pi-feishu.mjs` 硬编码 `~/.pi/agent/feishu`，设了环境变量后 CLI 看的是另一份 pid/绑定码/日志。CLI 现在读同一个开关
+- **`pi-feishu register-app` / `grant-scopes` 一跑就崩**：两个脚本 import 了已从依赖删除的 `qrcode-terminal`。注册流程收敛到 `src/setup/register-cli.ts`（权限清单只有一份，复用 `core/qr.ts`），`scripts/register-app.mjs` 变成 tsx 薄启动器；`grant-scopes.mjs` 改用 `scripts/qr.mjs`；新增 `test/scripts-imports.test.ts` 校验脚本 import 都可解析
+- **`select_static.initial_option` 传了 label**：官方语义是「initial_option 必须等于某个 option 的 value」。模型/思考卡因此永远显示「请选择」；`test/cards.test.ts` 的 linter 之前把错误规则固化成了断言，一并订正
+- **`bindExtensions` 缺 `onError`**：扩展抛错在 1.8.0 里只派发给 listener，不接就静默丢弃（daemon 里 db/ssh/MCP 的报错进不了日志）。`sdk.ts` 接上并写进 `FEISHU_LOG_FILE`
+- **`steer()` 丢 Promise**：1.8.0 返回 `Promise<QueuedInputDisposition>` 且可能 reject，直接丢弃会变成 unhandled rejection 打死 daemon。改为 catch 后记日志
+- **UI 宿主缺 16 个必填成员**：`ui-context.ts` 只实现 12/28 个还用 `as unknown as` 掩盖；`ExtensionRunner.setUIContext` 会包一层 `ui.editor(...)`，任何扩展调用就是 `TypeError`。补齐 stub（含 `editor` 走飞书 input 对话框、最小 `theme`），去掉双重断言；卡片按钮带上来的用户文本改走 `parseInbound`，不再把 `/` 开头的文本直接丢给 `session.prompt()`
+
+### Changed（packages/feishu）—— 复核顺带收敛
+
+- **`ownership.json` 加跨进程锁**：终端/pi-web 扩展与 daemon 各自「读→改→整文件 rename」，会互相覆盖登记（丢登记 = 同一会话被两边同时写）。新增 `core/file-lock.ts`（O_EXCL + 短暂重试 + 残留接管），register/release 走锁
+- **绑定码改用 `crypto.randomInt`**（原 `Math.random`）；`bind-code.json` 补 `lockedUsers`，重启后按用户锁定不再失效
+- **`transport.ts` 删掉两份死配置**：`outbound.streamThrottleMs` 只被 SDK 的 `channel.stream()` 读取（本仓库走 `updateCard` 整卡替换），`safety.batch.text.delayMs` 在 `chatQueue` 关闭时不生效；补 `domain` 支持，daemon 可用 `FEISHU_DOMAIN=lark` 走国际版
+- **`configure-bot-menu.mjs` 改用 SDK `Client.request`**：不再手写 fetch + 硬编码 `open.feishu.cn`（Lark 租户会 401）
+- **`MODEL_LEVELS` 补 `max`**（pi 1.8.0 的 ThinkingLevel 是 6 档 + `max`）
+- **依赖声明**：去掉从未 import 的 `typebox` / `@earendil-works/pi-tui` peer（`*` 会把旧版装进包内），`pi-coding-agent` peer 收紧为 `>=1.8.0`；`doctor` 增加「pi SDK import 冒烟」，光比版本号抓不到 ESM 链接错误
+- **测试**：新增 `text` / `file-lock` / `instance-lock` / `scripts-imports` 四组用例（203 → 217），并补 `scanSessions` 增量缓存用例
+
+### Changed（packages/feishu）—— 会话列表改两级导航（项目 → 会话），术语与卡片文案对齐
+
+- **会话列表改两级**：`/resume` 先出**项目列表卡**（`buildProjectListCard`，20 项/页）→ 点项目进**会话列表卡**（`buildResumeCard`，20 条/页，带「返回项目」）。去掉 `select_static` 装项目：本机实测 46 个项目 +「全部」= 47 个选项，第三方实现约 50 个选项即失败（官方无硬上限但不可赌）。会话页 8 条/页 → 20 条/页（1144 个会话下找一条从 140 次翻页降到 57 次）
+- **项目排序**：有活跃会话的项目优先（按项目内最新会话 mtime 倒序）；顶部固定「最近（全部项目）」虚拟项——跨项目按 mtime 取前 N，覆盖「接上刚才那条」的高频场景。`/resume all` 直接进该视图；`/resume 关键词` 在项目页标注关键词，进入项目后按名称/首条/项目路径搜索
+- **`/switch #序号` 修复**：`lastList` 之前只存 8 条（`slice` 长度），第 9 条永远 `#` 不到；现在存整页 20 条，与卡片可见条目对齐
+- **术语收敛（一个动作一个词）**：卡标题「恢复会话」→「会话列表」（与菜单按钮一致）；行内「绑定」→「继续」（= 接着这个会话聊）；「查看回放」→「回放当前会话」（与列表行的「整行=回放」区分）；「模型/思考」「模型与思考」统一为「模型 / 思考」。列表卡 note 修正：原写着「「查看」= 只读回放」但重构后行内已无「查看」按钮，改为「整行点击 = 只读回放 · 「继续」= 接着这个会话聊 · 「返回项目」回上一级」
+- **`/help` 与「菜单」拆开**：新增 `buildHelpCard()` 纯文字命令清单（斜杠命令 + 快捷词，零按钮）；`/help`、`帮助` → 命令清单；`菜单`、`menu` → 按钮面板（`buildMenuCard`）。此前三个词指向同一张按钮卡，敲 `/help` 期待命令说明却拿到按钮面板
+- **日期标签**：`#dayLabel` 补时分与跨年（「今天 14:06」/「12-05 09:12」/「2025-12-05 09:12」），此前「今天」与「12-05」混排且跨年不显示年份
+
+### Fixed（packages/feishu）—— 会话列表三处「看起来能点、实际没生效」
+
+- **列表空标题**：`title: e.name ?? (e.firstMessage ? … : "（未命名）")` —— `firstMessage` 是空串时 `??` 不兜底，列表出现整行空白（截图第 6 条）；改 `||`
+- **「命名会话」不落盘**：此前只写 `bindings.json`，而会话列表标题读的是会话文件里的 `session_info.name`，导致命名后列表标题永远不变。现在走 `session.setSessionName()` 写原生条目（`agent-session.js:3385` → `appendSessionInfo`），并立即 `#rebuildIndex()`；会话未激活时退化为只写本地记录并在回执里说明
+- **「从这里重试」是死按钮**：已完成卡的 `fork_last` 回调是空实现（`case "fork_last": return;`），点了没反应。现在回退到最后一条 user 消息之前（`navigateTree`），流式期间提示先 `/stop`
+
+### Changed（packages/feishu）—— 卡片迁移 JSON 2.0，按设计稿 v3.1 重排菜单/列表/模型/确认/消息卡
+
+- **卡片结构**：全面迁移 `schema 2.0`（`body.elements`、按钮 `behaviors` 回调、`config.width_mode`）；废弃的 `note` 改普通文本 `notation`+grey，`tag:"action"` 容器改 `column_set`，按钮不再带 `value`；`flex_mode` 统一 `none`（`stretch` 会把 2×2 按钮在手机上拉成 4 行），删掉 2.0 枚举外的 `horizontal_spacing:"default"`
+- **按钮网格**：`buttonGrid()` 改 `none + weighted + width:fill`，单按钮整行；图标改走 `icon:{tag:"standard_icon",token}`（token 逐个核对官方图标库），按钮文字不再带 emoji
+- **菜单卡**：9 个动作 → 4 主按钮（2×2）+ `overflow` 5 项（含停止生成）；新增状态块（当前会话/模型）与 header 标签（在线/未绑定/处理中），`#menuState()` 从绑定与活会话注入
+- **会话列表卡**：行改 `interactive_container` 描边（`has_border` + blue-100/blue-50，整行=回放）+ 内嵌 `column_set`（左 `weighted` 信息 / 右 `auto`「继续」）；项目维度见上一条两级导航（已不再用 `select_static`）；删除 PC 专属按钮（单份卡片 JSON 无法按设备显隐）
+- **模型卡**：按钮墙改双 `select_static`，**选择即生效**（不做暂存+应用：SDK 回调 12h 去重会让 pending 与 UI 不一致），选后 patch 同一张卡刷新副标题与 `initial_option`
+- **确认卡**：红 header + red-50 色块；二次确认改**卡内两段**（`dialog_ok` 就地把卡 patch 成确认页 → `dialog_ok2` 才执行），因为 `button.confirm` 只在表单内提交按钮上生效
+- **消息卡**：处理中（`buildProcessingCard`，红色全宽停止）+ 已完成（`buildCompletedCard`，3 操作 + overflow 收纳），副标题带耗时/工具次数；`buildQueuedCard` 已备好但轮次切换未接
+- **回调路由**：`#onCardAction` 按 `action.tag` 分支——`button` 取 `action.value`，`overflow`/`select_static` 取 `action.option`（`cmd:*` / `m:*` / `l:*` / `p:*`）；不分支这两类组件会静默无响应
+- **节流**：`STREAM_MIN_INTERVAL_MS=150`（6.67 QPS，超 `im.v1.message.patch` 单条 5 QPS）→ `CARD_PATCH_MIN_INTERVAL_MS=200`，`#schedulePush` 改用常量并修正注释（原注释引的是 CardKit 的 10 次/秒）
+- **测试**：`test/cards.test.ts` 由 7 条断言 1.0 结构改为 15 条，另新增 `card-queue` / `pending-send` / `link-notice` / `log-throttle` 四个纯模块测试与 `runtime-busy` 两条端到端用例（合计 196 条，含项目列表卡/会话列表卡/帮助卡三条新断言），新增 **2.0 结构 lint**（拒绝 schema 1.0 / `tag:action` / `note` / `wide_screen_mode` / 按钮 `value` / `stretch` / `horizontal_spacing:default` / emoji / 非法 `text_size` / 重复 option value / 超 200 组件 / 超 30KB），并先自测 lint 能抓出 1.0 卡片
+- **消息三态（#5）**：新增 `core/card-queue.ts` 排队卡账本——一条用户消息一张卡；排队时发「排队中 · 第 N 条」（可清空排队），pi 把 followUp 作为 user 消息 append 时按文本匹配把对应卡 patch 成「处理中」、上一张收尾成「已完成」；不用 `turn_start/turn_end` 判定（一次提问跨多个 turn，会把一个回答拆成多张卡）；abort / clearQueue / settle 都会把滞留卡改成「已取消」；`SessionHost.clearQueue()` 暴露 SDK 的全量清空（单条撤回需重排，暂不做）
+- **占用卡重发（#12）**：新增 `core/pending-send.ts`——被占用时把用户刚打的文本按 chatId 暂存 30 分钟（不放按钮 value，长文本会撑爆 30KB），占用卡多一个「重发这条」；取出即删、过期提示重发，反复重试不会丢文本
+- **断线通知 + 日志降噪（#7）**：新增 `core/link-notice.ts`（抖动窗口内只发第一张「断开」卡，长时间未恢复由每分钟 tick 补发，恢复时闭环）与 `core/log-throttle.ts`（同一日志窗口内只写一行 + 重复次数汇总，daemon 退出前 flush）；`daemon.ts` 改用 `LogThrottle`，WS 抖动不再把日志刷到几十 MB
+- **机器人原生菜单（#8）**：新增 `scripts/configure-bot-menu.mjs`（`pnpm --filter @nsyan/feishu bot-menu`，`--dry-run` 只打印请求体）——走 `POST /open-apis/bot/v3/bot_menu` 千人千面接口，5 项 `/new` `/resume` `/browse` `/model` `/stop`，`behavior.type=send_message` 发的是菜单名，所以 name 直接写命令；`MINIMAL_TENANT_SCOPES` 补 `application:bot.menu:write`（扫码新建的应用不再 403）
+
+## [db 1.3.9 / ssh 0.1.8 / feishu 0.1.0] - 2026-12-08
+
+### Fixed（packages/db、packages/ssh、packages/feishu）—— `ctx.mode` 不可信，确认框在 pi web 里退化成裸 ANSI
+
+- **pi-web 从 0.10 起把 `bindExtensions` 的 `mode` 从 `"rpc"` 改成 `"tui"`**（0.21.0 实测），但它只是个网页壳：`ui.custom()` 会把 TUI 组件 `render()` 成 ANSI 行推给网页。db/ssh 原先只判 `ctx.mode === "tui"` 就调 `custom()`，于是在 pi web 里弹出的确认框变成**裸 ANSI 边框 + dim 提示行，没有按钮、点不了**，SQL/bash 高亮全成乱码色块；而 pi-web 本身的原生确认弹窗（react-markdown + Prism，带高亮/按钮/滚动）被绕过没用上
+- **新增 `isRealTuiHost()`**（`db/src/ui/sql-confirm.ts`、`ssh/src/ui/confirm.ts`、`feishu/src/pi/ownership.ts` 各一份）：`mode === "tui"` 且 `ui.custom` 存在，再看 `ui.getAllThemes()` 是否非空——真 TUI 走 `getAvailableThemesWithPaths()`（至少含内置 `system` 主题，实测 3 条），pi-web 恒返回 `[]`。判定为非真 TUI 时退回 `ctx.ui.confirm()`，把同一份 Markdown 交给宿主原生弹窗渲染
+- **兼容旧宿主**：没有 `getAllThemes` 的旧版本按 `mode` 兜底（行为与改前一致）；探测抛错或返回非数组也按 `mode` 兜底——宁可当成真终端，也不误判成网页。老的 pi-web 0.9（报 `rpc`）本来就不进该分支，行为不变
+- **feishu 会话登记话术修正**：此前 pi-web 会话被登记成 `owner=tui, app=pi`，daemon 想接管时回「该会话正在终端运行，请先在终端 /exit」——用户根本不在终端。新增 `ownershipForHost()`，谎报 `tui` 的 web 壳登记成 `owner=other, mode=web, app=pi-web`，提示语改为「该会话正被 pi-web(pid …) 使用」
+- **测试**：db 新增 `isRealTuiHost` 判定矩阵与「pi-web 上下文不走 custom、confirm 收 Markdown」端到端用例（255 → 262）；ssh 同构用例（284 → 285）；feishu 新增判定矩阵、`ownershipForHost` 与「拒绝话术是 pi-web 而非终端」（156 → 159）
 
 ### Added（packages/feishu）—— 装完即可在 pi 会话里完成绑定
 
@@ -57,6 +124,7 @@
 - **openssh 传输到期自行 settle**：本地 `ssh` 进程被 `SIGTERM` 后，它派生的子进程可能仍占着 stdout/stderr 管道，`close` 要等管道 EOF 才触发，调用方会一直挂着。现在到期立即收尾，2s 后补 `SIGKILL`
 - **`waitFor.timeoutSec` 改为可选**，缺省 60s；确认框与 `ssh_exec` 描述/guideline 同步说明「这是空闲超时，不确定就省略，不要填大值」
 - **测试**：新增 `timeout.test.ts` 13 条（默认值、非法值退回、上限、touch 续期、续期后静默仍到期、硬顶报 `ceiling`、stop 后不复活、毫秒/秒单位）；`ssh2.test.ts` 新增 4 条（持续输出不杀、静默才报 `idle`、stderr 也算进展、断线不误报 `timeoutReason`）；`openssh.test.ts` 用假 `ssh` 脚本驱动真实 spawn 路径新增 3 条；测试 264 → 284
+- **已知瑕疵**：「撞到硬顶时报 ceiling」这条用例是时间敏感的（`idleMs: 20` / `ceilingMs: 100`，靠 20 次 `tick(10)` 累加），事件循环抖动时定时器会提前一拍判成 `idle`，实测约 10% 偶发失败。与被测逻辑无关，待后续改用假定时器或放宽阈值
 
 ### Changed（packages/ssh）—— 传输进度带 MB 与百分比
 

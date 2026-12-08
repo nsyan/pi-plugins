@@ -11,8 +11,32 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { withFileLock } from "../core/file-lock.js";
 
 export type OwnershipOwner = "daemon" | "tui" | "other";
+
+/**
+ * 宿主是不是**真**终端 pi（而不是谎报 mode="tui" 的 pi-web）。
+ *
+ * pi-web 从 0.10 起把 bindExtensions 的 mode 从 "rpc" 改成 "tui"（0.21.0 实测），
+ * 但它的扩展 UI 上下文里 getAllThemes() 恒返回 []；真 TUI 走
+ * getAvailableThemesWithPaths()，至少含内置 system 主题，永远非空。
+ * 缺这个方法的旧宿主按 mode 兜底，保持原有行为。
+ *
+ * 纯函数，不 import 任何 pi 运行时模块（本文件零依赖边界）。
+ */
+export function isRealTuiHost(ctx: any): boolean {
+  if (ctx?.mode !== "tui") return false;
+  if (typeof ctx?.ui?.custom !== "function") return false;
+  if (typeof ctx?.ui?.getAllThemes !== "function") return true;
+  try {
+    const themes = ctx.ui.getAllThemes();
+    if (!Array.isArray(themes)) return true;
+    return themes.length > 0;
+  } catch {
+    return true;
+  }
+}
 
 export interface OwnershipEntry {
   owner: OwnershipOwner;
@@ -52,6 +76,21 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+/**
+ * 本次登记该写成什么。
+ *
+ * 真终端：owner=tui、app=pi（（或探测到的 pi-web）），提示语是「该会话正在终端运行」。
+ * 谎报 mode="tui" 的 web 壳：owner=other、mode=web、app=pi-web，提示语是
+ * 「该会话正被 pi-web(pid …) 使用」——而不是叫用户去终端 /exit（他根本不在终端）。
+ */
+export function ownershipForHost(
+  ctx: any,
+  appOf: () => string = () => "pi",
+): { owner: OwnershipOwner; mode: string; app: string } {
+  if (isRealTuiHost(ctx)) return { owner: "tui", mode: "tui", app: appOf() };
+  return { owner: "other", mode: "web", app: "pi-web" };
+}
+
 export class OwnershipRegistry {
   #file: string;
   #selfPid: number;
@@ -69,6 +108,19 @@ export class OwnershipRegistry {
       if (raw?.version === 1 && raw.sessions) return raw as OwnershipFile;
     } catch {}
     return { version: 1, sessions: {} };
+  }
+
+  /**
+   * 读改写整套操作必须在同一把跨进程锁里：写者除 daemon 还有终端/pi-web 里的扩展进程，
+   * 各自「读 → 改 → 整文件 rename」会互相覆盖掉对方的登记（丢登记 = 该会话被两边同时写）。
+   */
+  #mutate<T>(fn: (file: OwnershipFile) => T): T {
+    return withFileLock(`${this.#file}.lock`, () => {
+      const file = this.#read();
+      const result = fn(file);
+      this.#write(file);
+      return result;
+    });
   }
 
   #write(file: OwnershipFile): void {
@@ -89,29 +141,29 @@ export class OwnershipRegistry {
   }
 
   register(sessionPath: string, input: { owner: OwnershipOwner; mode?: string; app?: string; pid?: number }): OwnershipEntry {
-    const file = this.#read();
-    const entry: OwnershipEntry = {
-      owner: input.owner,
-      mode: input.mode,
-      app: input.app,
-      pid: input.pid,
-      pidStartedAt: input.pid != null ? pidStartedAt(input.pid) : undefined,
-      since: new Date(this.#now()).toISOString(),
-    };
-    file.sessions[sessionPath] = entry;
-    this.#write(file);
-    return entry;
+    return this.#mutate((file) => {
+      const entry: OwnershipEntry = {
+        owner: input.owner,
+        mode: input.mode,
+        app: input.app,
+        pid: input.pid,
+        pidStartedAt: input.pid != null ? pidStartedAt(input.pid) : undefined,
+        since: new Date(this.#now()).toISOString(),
+      };
+      file.sessions[sessionPath] = entry;
+      return entry;
+    });
   }
 
   /** CAS 释放：只删自己的登记（byPid 匹配才删），防止误删别人的 */
   release(sessionPath: string, byPid?: number): boolean {
-    const file = this.#read();
-    const e = file.sessions[sessionPath];
-    if (!e) return false;
-    if (byPid != null && e.pid != null && e.pid !== byPid) return false;
-    delete file.sessions[sessionPath];
-    this.#write(file);
-    return true;
+    return this.#mutate((file) => {
+      const e = file.sessions[sessionPath];
+      if (!e) return false;
+      if (byPid != null && e.pid != null && e.pid !== byPid) return false;
+      delete file.sessions[sessionPath];
+      return true;
+    });
   }
 
   /** daemon 想写 sessionPath 的仲裁结论 */

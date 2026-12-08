@@ -5,6 +5,7 @@
  * 事件经 subscribe 转发给 runtime（CardKit 流式消费）；agent_settled 时推进指纹基线。
  */
 import { existsSync } from "node:fs";
+import { FINGERPRINT_QUIET_MS } from "../core/constants.js";
 import type { AgentSession, AgentSessionEvent, AgentSessionServices } from "@earendil-works/pi-coding-agent";
 import { LRUPool } from "../core/pool.js";
 import { createDaemonSession, type CreateDaemonSessionOptions } from "./sdk.js";
@@ -30,6 +31,10 @@ export interface SessionHostOptions {
   /** runtime 挂钩：转发 SDK 事件（message_update/agent_settled/…） */
   onEvent?: (info: { key: string; event: AgentSessionEvent }) => void;
   onEvicted?: (key: string) => void;
+  /** 内部错误出口（扩展抛错、steer 被拒等）；不接就只能靠未处理异常砸死进程 */
+  onError?: (msg: string) => void;
+  /** 指纹 changed 后等待文件安静的阈值（默认 FINGERPRINT_QUIET_MS） */
+  quietMs?: number;
   now?: () => number;
 }
 
@@ -45,6 +50,8 @@ export type PromptOutcome =
   | { status: "started" }
   | { status: "queued" }
   | { status: "busy"; reason: string }
+  /** 另一个运行时正在写会话文件（mtime 太新）：此时重 open 会读到半截 JSONL，等安静再重试 */
+  | { status: "wait"; reason: string }
   | { status: "resynced"; reason: string };
 
 export class SessionHost {
@@ -93,6 +100,7 @@ export class SessionHost {
       uiContext: this.#opts.uiContext,
       modelRuntimeSignal: this.#opts.modelRuntimeSignal,
       resolveProjectTrust: this.#opts.resolveProjectTrust,
+      ...(this.#opts.onError ? { onExtensionError: this.#opts.onError } : {}),
     });
     // SDK 延迟落盘：没有对话前 SessionManager.create() 不写文件（_persist 在 !_hasConversation 时返回）。
     // 因此 sessionPath 可能尚不存在；resync 时要按「文件是否存在」决定 open 还是 create。
@@ -139,7 +147,20 @@ export class SessionHost {
     const hosted = this.#pool.get(key);
     if (!hosted) return { status: "busy", reason: "会话未绑定（先 /new 或 /resume）" };
     const fpCheck = this.#opts.fingerprints.check(hosted.sessionPath);
-    if (fpCheck === "changed") return { status: "resynced", reason: "检测到其他运行时写入，已按文件同步最新内容，请重新发送" };
+    if (fpCheck === "changed") {
+      // 外部写入方（终端 pi / pi-web）是连续 append：文件刚被动过就重 open 可能读到半截行。
+      // 设计里 FINGERPRINT_QUIET_MS 就是干这个的，之前是死常量。
+      const fp = this.#opts.fingerprints.current(hosted.sessionPath);
+      const quietMs = this.#opts.quietMs ?? FINGERPRINT_QUIET_MS;
+      // 用真实时钟比 mtime（注入的 now 是给 LRU/空闲判定用的逻辑时钟，与文件时间不同源）。
+      // 允许 1 分钟内的「未来」mtime（APFS 纳秒精度 + 取整会算出 -0.7ms），
+      // 但严重超前的时间戳按时钟偏移处理，否则会永久卡在 wait。
+      const ageMs = fp ? Date.now() - fp.mtimeMs : Number.POSITIVE_INFINITY;
+      if (quietMs > 0 && ageMs > -60_000 && ageMs < quietMs) {
+        return { status: "wait", reason: `检测到另一个运行时正在写这个会话（${Math.round(quietMs / 1000)} 秒内有过写入），等它写完再发一次` };
+      }
+      return { status: "resynced", reason: "检测到其他运行时写入，已按文件同步最新内容，请重新发送" };
+    }
     if (fpCheck === "unknown") this.#opts.fingerprints.capture(hosted.sessionPath);
     const verdict = this.#opts.ownership.canTakeOver(hosted.sessionPath);
     if (!verdict.ok) return { status: "busy", reason: verdict.reason ?? "会话被占用" };
@@ -166,7 +187,21 @@ export class SessionHost {
   }
 
   steer(key: string, text: string): void {
-    this.#pool.get(key)?.session.steer(text);
+    const hosted = this.#pool.get(key);
+    if (!hosted) return;
+    // 1.8.0 的 steer() 返回 Promise 且可能 reject（例如文本是扩展命令），
+    // 直接丢掉会变成 unhandled rejection —— Node 默认就会把 daemon 整个打死。
+    void Promise.resolve(hosted.session.steer(text)).catch((e) =>
+      this.#opts.onError?.(`steer failed: ${(e as Error)?.message}`),
+    );
+  }
+
+  /**
+   * 清空排队（steering + followUp 全量清，pi SDK 只有这个粒度）。
+   * 「清空排队」按钮用它；单条撤回需要 clearQueue 后按序重排，暂不做。
+   */
+  clearQueue(key: string): { steering: string[]; followUp: string[] } | undefined {
+    return this.#pool.get(key)?.session.clearQueue();
   }
 
   async abort(key: string): Promise<void> {

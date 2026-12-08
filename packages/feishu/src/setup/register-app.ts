@@ -18,6 +18,8 @@ export const MINIMAL_TENANT_SCOPES = [
   "im:message:send_as_bot",
   "im:message.p2p_msg:readonly",
   "im:chat:readonly",
+  // 机器人原生菜单（scripts/configure-bot-menu.mjs）需要；缺了会 403/99991672
+  "application:bot.menu:write",
 ];
 
 export const MINIMAL_EVENTS = ["im.message.receive_v1"];

@@ -6,7 +6,7 @@
  * 放 devDependencies 会让别人装完直接 ERR_MODULE_NOT_FOUND（0.1.0 的老坑）。
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadCredentials } from "../core/credentials.js";
@@ -63,14 +63,24 @@ export async function startDaemon(opts: StartOptions): Promise<StartResult> {
     return { ok: false, error: (e as Error).message };
   }
   if (!child.pid) return { ok: false, error: "spawn 未返回 pid" };
-  writeFileSync(join(dir, "daemon.pid"), `${child.pid}\n`);
+  // pid 文件由 daemon 自己写（它先抢 daemon.lock 再写 pid）：
+  // 在这里抢先写会把「抢锁失败随即退出」的子进程 pid 留在盘上，
+  // daemonState 就会显示一个假 pid，`stop` 也停不掉真正在跑的那个。
   child.unref();
+  const exit = { code: null as number | null, signal: null as string | null };
+  child.once("exit", (code, signal) => {
+    exit.code = code ?? 0;
+    exit.signal = signal ?? null;
+  });
 
   // 给它一点时间把进程建起来（ESM + tsx 首次加载约 0.3–1s）
   const deadline = Date.now() + (opts.readyTimeoutMs ?? 1500);
   while (Date.now() < deadline) {
+    if (exit.code !== null || exit.signal !== null) {
+      return { ok: false, error: `daemon 启动后立即退出（code=${exit.code ?? "-"} signal=${exit.signal ?? "-"}）。常见原因：已有一个 daemon 在跑（看 daemon.lock）、凭据无效。日志：${logPath}` };
+    }
     const st = daemonState(dir);
-    if (st.state === "running") return { ok: true, pid: child.pid, logPath };
+    if (st.state === "running" && st.pid === child.pid) return { ok: true, pid: child.pid, logPath };
     await new Promise((r) => setTimeout(r, 100));
   }
   // 没等到也返回成功（进程可能还在初始化）；真正的失败会在 status/logs 里体现

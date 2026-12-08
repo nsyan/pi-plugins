@@ -5,6 +5,7 @@
  * - 两者皆空 = 拒绝所有人（含卡片回调）；唯一例外是 provisioning 期的 6 位绑定码
  * 本模块纯数据，不碰文件/网络（AGENTS.md core 边界）；持久化由 runtime 层做。
  */
+import { randomInt } from "node:crypto";
 import type { BindCodeConfig, FeishuConfig } from "./config.js";
 
 export type Decision = "allow" | "reject" | "verify-bind";
@@ -116,7 +117,8 @@ export class BindState {
   }
 
   issue(now = this.#now()): { code: string; expiresAt: number } {
-    const value = String(Math.floor(100000 + Math.random() * 900000));
+    // crypto 而不是 Math.random：6 位码是唯一的准入凭据，PRNG 可预测等于没有熵。
+    const value = String(randomInt(100000, 1000000));
     const expiresAt = now + this.#cfg.ttlMinutes * 60_000;
     this.#code = { value, expiresAt, failsByUser: new Map(), lockedUsers: new Set(), totalFails: 0 };
     return { code: value, expiresAt };

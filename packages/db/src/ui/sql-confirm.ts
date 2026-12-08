@@ -6,12 +6,16 @@
 // - ctx.ui.confirm 底层是 SelectList，标题/正文按纯文本渲染，无法高亮；
 // - ctx.ui.custom 可挂任意 TUI 组件，且 pi-tui 的 Markdown 代码块会调用
 //   theme.highlightCode（cli-highlight），这就是 TUI 的 SQL 语法高亮入口；
-// - RPC（pi-web）下 custom() 返回 undefined，但 pi-web 0.9.x 的确认弹窗正文
-//   用 react-markdown 渲染，代码围栏走 Prism（已注册 sql/json），因此**发 Markdown
-//   就能在 pi web 里高亮**（还会自带语言标签/行号/复制按钮 + 正文原生滚动）。
+// - RPC（pi-web）下 confirm 的正文用 react-markdown 渲染，代码围栏走 Prism
+//   （已注册 sql/json），因此**发 Markdown 就能在 pi web 里高亮**（还会自带语言
+//   标签/行号/复制按钮 + 正文原生滚动）。
 //   注意：Markdown 会把单个换行折叠成空格，所以标签之间必须用空行/列表分隔。
 // - RPC 的 confirm 请求只有 title/message/timeout，弹窗尺寸由 pi-web 写死
 //   （560×760），插件层改不了。
+// - **ctx.mode 不可信**：pi-web 从 0.10 起把 bindExtensions 的 mode 从 "rpc"
+//   改成 "tui"（0.21.0 实测），但它的 ui.custom() 只是把 TUI 组件 render 成 ANSI
+//   行丢进网页——弹窗变成裸 ANSI 边框 + dim 提示行，没有按钮，与原生确认框完全
+//   两个样子。所以这里改用 getAllThemes() 探真伪（见 isRealTuiHost）。
 import type { DbTypeId } from "../core/types.js";
 import { displayLangFor, formatSqlForDisplay } from "../core/sql-format.js";
 
@@ -75,6 +79,28 @@ export function buildSqlConfirmMarkdown(info: SqlConfirmInfo): string {
   return lines.join("\n");
 }
 
+/**
+ * 判断宿主是不是**真** TUI（而不是 pi-web 那种谎报 mode="tui" 的 web 壳）。
+ *
+ * pi-web 0.21.0 的扩展 UI 上下文：mode 报 "tui"、custom() 存在（把 TUI 组件 render
+ * 成 ANSI 行推给网页）、但 getAllThemes() 恒返回 []（真 TUI 走
+ * getAvailableThemesWithPaths()，至少含内置 system 主题，永远非空）。
+ * 没有 getAllThemes 的旧宿主按 mode 兜底，保持原有行为。
+ */
+export function isRealTuiHost(ctx: any): boolean {
+  if (ctx?.mode !== "tui") return false;
+  if (typeof ctx?.ui?.custom !== "function") return false;
+  if (typeof ctx?.ui?.getAllThemes !== "function") return true;
+  try {
+    const themes = ctx.ui.getAllThemes();
+    // 返回 undefined/非数组视为探测失败，按 mode 兜底而不是误判成 web
+    if (!Array.isArray(themes)) return true;
+    return themes.length > 0;
+  } catch {
+    return true;
+  }
+}
+
 /** TUI 自定义弹窗：标题 + Markdown 正文（引用/列表/高亮 SQL 代码块）+ 操作提示 */
 async function showTuiConfirm(ctx: any, markdown: string): Promise<boolean> {
   const [{ DynamicBorder, getMarkdownTheme }, { Container, Markdown, matchesKey, Text }] = await Promise.all([
@@ -112,7 +138,7 @@ async function showTuiConfirm(ctx: any, markdown: string): Promise<boolean> {
  */
 export async function confirmSqlExecution(ctx: any, info: SqlConfirmInfo): Promise<boolean> {
   const markdown = buildSqlConfirmMarkdown(info);
-  if (ctx?.mode === "tui" && typeof ctx?.ui?.custom === "function") {
+  if (isRealTuiHost(ctx)) {
     try {
       return await showTuiConfirm(ctx, markdown);
     } catch {

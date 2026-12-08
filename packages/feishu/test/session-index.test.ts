@@ -108,3 +108,38 @@ test("groupByProject + listByCwd：按项目分组、组内与列表均按修改
   assert.deepEqual(g.get("/w/p1")!.map((e) => e.id), ["b", "a"]);
   assert.deepEqual(listByCwd(entries, "/w/p1").map((e) => e.id), ["b", "a"]);
 });
+
+test("scanSessions 带缓存：未变动的文件不重新解析，只补解析新增/变动项", () => {
+  const root = mkdtempSync(join(tmpdir(), "idx-cache-"));
+  try {
+    const a = writeSession(root, "--w-a--", "a.jsonl", [HDR("sa", "/w/a"), U("u1", null, "第一版")]);
+    writeSession(root, "--w-b--", "b.jsonl", [HDR("sb", "/w/b"), U("u1", null, "b 的内容")]);
+
+    const cache = new Map();
+    const first = scanSessions(root, cache);
+    assert.equal(first.length, 2);
+    assert.equal(cache.size, 2);
+
+    // 缓存命中：返回的条目对象应是同一个引用（证明没重新解析）
+    const second = scanSessions(root, cache);
+    assert.equal(second.length, 2);
+    const byId = new Map(second.map((e) => [e.id, e]));
+    assert.equal(byId.get("sa"), first.find((e) => e.id === "sa"));
+
+    // 改动一个文件（mtime 变化）：只有它被重新解析
+    writeSession(root, "--w-a--", "a.jsonl", [HDR("sa", "/w/a"), U("u1", null, "第二版"), A("a1", "u1", "回答")]);
+    const third = scanSessions(root, cache);
+    const a3 = third.find((e) => e.id === "sa")!;
+    assert.notEqual(a3, first.find((e) => e.id === "sa"));
+    assert.equal(a3.messageCount, 2);
+    assert.equal(third.find((e) => e.id === "sb"), first.find((e) => e.id === "sb"));
+
+    // 删除文件：条目消失，缓存同步收缩
+    rmSync(a);
+    const fourth = scanSessions(root, cache);
+    assert.deepEqual(fourth.map((e) => e.id), ["sb"]);
+    assert.equal(cache.size, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

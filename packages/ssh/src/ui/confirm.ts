@@ -8,9 +8,12 @@
 // 能力边界（与 packages/db/src/ui/sql-confirm.ts 同一套结论，已核对 pi 源码）：
 // - ctx.ui.confirm 底层是 SelectList，纯文本、单换行会折叠；
 // - ctx.ui.custom 可挂任意 TUI 组件，pi-tui 的 Markdown 代码块会走 highlightCode；
-// - RPC（pi-web）下 custom() 不可用，但 pi-web 0.9.x 的确认弹窗正文用 react-markdown
-//   渲染、代码围栏走 Prism（已注册 bash），所以**发同一份 Markdown 就能在 pi web 里高亮**；
+// - RPC（pi-web）下 confirm 的正文用 react-markdown 渲染、代码围栏走 Prism（已注册
+//   bash），所以**发同一份 Markdown 就能在 pi web 里高亮**；
 // - RPC 的 confirm 请求只有 title/message/timeout，弹窗尺寸由 pi-web 写死，插件改不了。
+// - **ctx.mode 不可信**：pi-web 从 0.10 起把 bindExtensions 的 mode 从 "rpc" 改成
+//   "tui"（0.21.0 实测），ui.custom() 只是把组件 render 成 ANSI 行推给网页——确认框
+//   就成了裸 ANSI 边框 + dim 提示行。判真伪见 isRealTuiHost。
 //
 // 相对 db 那份（0.1.2 补齐）：deploy/rollback 的剧本 + notes 比一条 SQL 长得多，
 // 挤在编辑器槽里会把转录区顶走，所以这里自己做了**视口滚动**（db 那份没有），
@@ -147,6 +150,28 @@ export function viewportHeight(terminalRows: number | undefined): number {
   return Math.max(4, Math.floor(rows) - 8);
 }
 
+/**
+ * 判断宿主是不是**真** TUI（而不是 pi-web 那种谎报 mode="tui" 的 web 壳）。
+ *
+ * pi-web 0.21.0 的扩展 UI 上下文：mode 报 "tui"、custom() 存在（把 TUI 组件 render
+ * 成 ANSI 行推给网页）、但 getAllThemes() 恒返回 []（真 TUI 走
+ * getAvailableThemesWithPaths()，至少含内置 system 主题，永远非空）。
+ * 没有 getAllThemes 的旧宿主按 mode 兜底，保持原有行为。
+ */
+export function isRealTuiHost(ctx: any): boolean {
+  if (ctx?.mode !== "tui") return false;
+  if (typeof ctx?.ui?.custom !== "function") return false;
+  if (typeof ctx?.ui?.getAllThemes !== "function") return true;
+  try {
+    const themes = ctx.ui.getAllThemes();
+    // 返回 undefined/非数组视为探测失败，按 mode 兜底而不是误判成 web
+    if (!Array.isArray(themes)) return true;
+    return themes.length > 0;
+  } catch {
+    return true;
+  }
+}
+
 /** TUI 自定义弹窗：标题 + Markdown 正文（引用/列表/高亮代码块）+ 滚动 + 操作提示 */
 async function showTuiConfirm(ctx: any, title: string, markdown: string): Promise<boolean> {
   const [{ DynamicBorder, getMarkdownTheme }, { Container, Markdown, matchesKey, Text, truncateToWidth }] = await Promise.all([
@@ -236,7 +261,7 @@ async function showTuiConfirm(ctx: any, title: string, markdown: string): Promis
 export async function confirmRemoteAction(ctx: any, info: RemoteConfirmInfo): Promise<boolean> {
   const markdown = buildRemoteConfirmMarkdown(info);
   const title = confirmTitle(info);
-  if (ctx?.mode === "tui" && typeof ctx?.ui?.custom === "function") {
+  if (isRealTuiHost(ctx)) {
     try {
       return await showTuiConfirm(ctx, title, markdown);
     } catch {

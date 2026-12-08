@@ -15,13 +15,16 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
+import { randomInt } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(here, "..");
 const require = createRequire(import.meta.url);
-const cfgDir = join(homedir(), ".pi", "agent", "feishu");
+// 与 daemon / 向导共用同一个覆盖开关：以前这里硬编码，设了 FEISHU_CONFIG_DIR 之后
+// CLI 看的是另一份 pid/绑定码/日志（daemon 却读环境变量那份）。
+const cfgDir = process.env.FEISHU_CONFIG_DIR ?? join(homedir(), ".pi", "agent", "feishu");
 const credsPath = join(cfgDir, "credentials.json");
 const configPath = join(cfgDir, "config.json");
 const pidPath = join(cfgDir, "daemon.pid");
@@ -157,7 +160,9 @@ async function bindOnly() {
 /** 生成并打印 6 位码（写 bind-code.json，与 /feishu 向导共用格式） */
 function printBindCode(cfg) {
   const ttlMinutes = cfg?.bindCode?.ttlMinutes ?? 10;
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  // crypto 而不是 Math.random：这是个 6 位一次的认证凭据，别用可预测的 PRNG。
+  // 与 core/policy.ts 的 BindState.issue 用同一种取法（同一格式，谁先写谁生效）。
+  const code = String(randomInt(100000, 1000000));
   const expiresAt = Date.now() + ttlMinutes * 60_000;
   write0600(join(cfgDir, "bind-code.json"), { code, expiresAt, failsByUser: {}, totalFails: 0 });
   const hh = new Date(expiresAt).toLocaleTimeString();
@@ -294,6 +299,12 @@ async function doctor() {
     const [maj, min] = v.split(".").map(Number);
     if (maj < 1 || (maj === 1 && min < 8)) throw new Error(`需要 ≥1.8.0，实际 ${v}`);
     return v;
+  });
+  await check("pi SDK 可加载（import 冒烟）", async () => {
+    // 版本号对得上不代表能加载：peer 依赖被换成不兼容版本时，这里才暴露 ESM 链接错误。
+    const m = await import("@earendil-works/pi-coding-agent");
+    if (typeof m.createAgentSessionFromServices !== "function") throw new Error("缺少 createAgentSessionFromServices");
+    return "ok";
   });
   await check("凭据可连（bot/info）", async () => {
     const Lark = await import("@larksuiteoapi/node-sdk");

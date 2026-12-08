@@ -136,6 +136,8 @@ function fakeTui(rows = 40) {
   const ctx = {
     mode: "tui",
     ui: {
+      // 真 TUI 才有主题列表（pi-web 谎报 mode=tui 但这里恒 []）
+      getAllThemes: () => [{ name: "system" }],
       custom: async (factory: any) => {
         const tui = { terminal: { rows }, requestRender: () => { state.renders += 1; } };
         const keybindings = { matches: (data: string, name: string) => {
@@ -245,11 +247,36 @@ describe("confirmRemoteAction（RPC / pi web）", () => {
     const ctx = {
       mode: "tui",
       ui: {
+        getAllThemes: () => [{ name: "system" }],
         custom: async () => { throw new Error("boom"); },
         confirm: async () => { confirmed = true; return false; },
       },
     };
     assert.equal(await confirmRemoteAction(ctx, { host: "h", action: "a", command: "rm x" }), false);
     assert.equal(confirmed, true);
+  });
+
+  it("pi-web 0.21.0（mode=tui 但 getAllThemes 为 []）：不走 custom，confirm 收 Markdown", async () => {
+    let customCalled = false;
+    let message = "";
+    const ctx = {
+      mode: "tui",
+      ui: {
+        getAllThemes: () => [],
+        custom: async () => { customCalled = true; return undefined; },
+        confirm: async (_t: string, m: string) => { message = m; return true; },
+      },
+    };
+    const ok = await confirmRemoteAction(ctx, {
+      host: "szzf-58",
+      action: "部署 20261118",
+      danger: "destructive",
+      reason: "发版",
+      command: "systemctl restart app",
+    });
+    assert.equal(ok, true);
+    assert.equal(customCalled, false, "pi web 不该走 custom（否则弹窗变成裸 ANSI 面板）");
+    assert.match(message, /执行理由/);
+    assert.match(message, /```bash\nsystemctl restart app\n```/);
   });
 });

@@ -18,6 +18,8 @@ export interface BindCodeFile {
   code: string;
   expiresAt: number;
   failsByUser: Record<string, number>;
+  /** 已被锁定的 open_id（错太多次）：以前只存在内存里，daemon 重启就忘 */
+  lockedUsers?: string[];
   totalFails: number;
 }
 
@@ -34,6 +36,7 @@ export function readBindCodeFile(configDir: string): BindCodeFile | undefined {
       code: raw.code,
       expiresAt: raw.expiresAt,
       failsByUser: raw.failsByUser ?? {},
+      lockedUsers: Array.isArray(raw.lockedUsers) ? raw.lockedUsers : [],
       totalFails: raw.totalFails ?? 0,
     };
   } catch {
@@ -50,7 +53,7 @@ export function loadBindState(configDir: string, cfg: BindCodeConfig, now: () =>
       value: file.code,
       expiresAt: file.expiresAt,
       failsByUser: Object.entries(file.failsByUser),
-      lockedUsers: [],
+      lockedUsers: file.lockedUsers ?? [],
       totalFails: file.totalFails,
     },
     cfg,
@@ -71,6 +74,7 @@ export function saveBindState(configDir: string, state: ReturnType<BindState["to
     code: state.value,
     expiresAt: state.expiresAt,
     failsByUser: Object.fromEntries(state.failsByUser),
+    lockedUsers: [...state.lockedUsers],
     totalFails: state.totalFails,
   };
   mkdirSync(configDir, { recursive: true });

@@ -14,7 +14,7 @@ import { createExtensionUIHost } from "../src/pi/ui-context";
  * 不真跑模型（无 API key）。resync/busy 分支都在触达 SDK prompt 之前短路。
  */
 
-function setup(root: string) {
+function setup(root: string, opts: { quietMs?: number } = {}) {
   const agentDir = join(root, "agent");
   const cwd = join(root, "proj");
   mkdirSync(join(agentDir, "extensions"), { recursive: true });
@@ -41,6 +41,8 @@ function setup(root: string) {
     uiContext: ui,
     onEvent: (info) => events.push({ key: info.key, type: info.event.type }),
     onEvicted: (key) => events.push({ key, type: "__evicted__" }),
+    // 默认关掉「等文件安静」窗口：这些用例测的是 resync 链路本身，不是静默判定
+    quietMs: opts.quietMs ?? 0,
     now: () => now,
   });
   return { host, events, cwd, agentDir, bump: (ms: number) => (now += ms), now: () => now, shutdown: async () => { await host.shutdown(); abort.abort(); } };
@@ -126,6 +128,35 @@ test("sweepIdle：空闲超时的会话被释放，活跃的保留", async () =>
     assert.deepEqual(swept, ["chat:old"]);
     assert.deepEqual(host.keys(), ["chat:fresh"]);
     assert.ok(now() >= 1200);
+  } finally {
+    await shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("prompt：外部正在写（mtime 太新）→ wait，不重 open；静默后转为 resync", async () => {
+  const root = mkdtempSync(join(tmpdir(), "host-"));
+  const { host, cwd, shutdown } = setup(root, { quietMs: 3000 });
+  try {
+    const hosted = await host.bind("chat:ou_o", { cwd });
+    mkdirSync(dirname(hosted.sessionPath), { recursive: true });
+    writeFileSync(hosted.sessionPath, JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "t", cwd }) + "\n");
+    host["__test_capture"](hosted.sessionPath);
+    // 基线之后再写一次（模拟终端 pi 正在 append）
+    writeFileSync(hosted.sessionPath, JSON.stringify({ type: "session", version: 3, id: "x", timestamp: "t", cwd }) + "\n" + JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "x" } }) + "\n");
+
+    // 刚被写过（mtime ≈ 现在）→ 不能重 open（会读到半截 JSONL），只提示等它写完
+    const w = await host.prompt("chat:ou_o", "继续");
+    assert.equal(w.status, "wait");
+    assert.match((w as any).reason, /正在写/);
+    assert.equal(host.get("chat:ou_o")!.session, hosted.session, "wait 不能重建 session");
+
+    // 静默超过阈值 → 正常 resync（重建 session）
+    const old = new Date(Date.now() - 10_000);
+    utimesSync(hosted.sessionPath, old, old);
+    const r = await host.prompt("chat:ou_o", "继续");
+    assert.equal(r.status, "resynced");
+    assert.notEqual(host.get("chat:ou_o")!.session, hosted.session);
   } finally {
     await shutdown();
     rmSync(root, { recursive: true, force: true });

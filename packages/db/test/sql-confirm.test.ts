@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { confirmSqlExecution, buildSqlConfirmMarkdown } from "../src/ui/sql-confirm.js";
+import { confirmSqlExecution, buildSqlConfirmMarkdown, isRealTuiHost } from "../src/ui/sql-confirm.js";
 
 const fakeTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
 
@@ -62,6 +62,37 @@ describe("buildSqlConfirmMarkdown（弹窗正文，TUI 与 pi web 共用）", ()
   });
 });
 
+describe("isRealTuiHost（区分真 TUI 与谎报 mode=tui 的 web 壳）", () => {
+  it("mode 不是 tui → false", () => {
+    assert.equal(isRealTuiHost({ mode: "rpc", ui: { custom: () => {} } }), false);
+    assert.equal(isRealTuiHost(undefined), false);
+    assert.equal(isRealTuiHost({ mode: "json" }), false);
+  });
+
+  it("没有 custom → false（根本走不了自定义组件）", () => {
+    assert.equal(isRealTuiHost({ mode: "tui", ui: { getAllThemes: () => [{}] } }), false);
+  });
+
+  it("真 TUI：getAllThemes 非空 → true", () => {
+    const ctx = { mode: "tui", ui: { custom: () => {}, getAllThemes: () => [{ name: "system" }] } };
+    assert.equal(isRealTuiHost(ctx), true);
+  });
+
+  it("pi-web 0.21.0：mode=tui + custom 存在 + getAllThemes 恒 [] → false", () => {
+    const ctx = { mode: "tui", ui: { custom: () => {}, getAllThemes: () => [] } };
+    assert.equal(isRealTuiHost(ctx), false);
+  });
+
+  it("旧宿主没有 getAllThemes → 按 mode 兜底 true", () => {
+    assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {} } }), true);
+  });
+
+  it("getAllThemes 抛错/返回非数组 → 不误判成 web，按 mode 兜底 true", () => {
+    assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => { throw new Error("x"); } } }), true);
+    assert.equal(isRealTuiHost({ mode: "tui", ui: { custom: () => {}, getAllThemes: () => undefined } }), true);
+  });
+});
+
 describe("confirmSqlExecution", () => {
   it("TUI：走 custom 组件，Enter 确认 / Esc 取消", async () => {
     let comp: any;
@@ -69,6 +100,7 @@ describe("confirmSqlExecution", () => {
     const ctx = {
       mode: "tui",
       ui: {
+        getAllThemes: () => [{ name: "system" }],
         custom: async (factory: any) => {
           comp = factory(null, fakeTheme, null, (v: boolean) => { resolved = v; });
           return undefined;
@@ -110,6 +142,7 @@ describe("confirmSqlExecution", () => {
     const ctx = {
       mode: "tui",
       ui: {
+        getAllThemes: () => [{ name: "system" }],
         custom: async () => { throw new Error("boom"); },
         confirm: async (_t: string, m: string) => { confirmed = true; message = m; return false; },
       },
@@ -117,6 +150,29 @@ describe("confirmSqlExecution", () => {
     const ok = await confirmSqlExecution(ctx, { sql: "delete from t", type: "postgresql" });
     assert.equal(ok, false);
     assert.equal(confirmed, true);
+    assert.ok(message.includes("```sql"), message);
+  });
+
+  it("pi-web 0.21.0（mode=tui 但 getAllThemes 为 []）：不走 custom，confirm 收 Markdown", async () => {
+    let customCalled = false;
+    let message = "";
+    const ctx = {
+      mode: "tui",
+      ui: {
+        getAllThemes: () => [],
+        custom: async () => { customCalled = true; return undefined; },
+        confirm: async (_t: string, m: string) => { message = m; return true; },
+      },
+    };
+    const ok = await confirmSqlExecution(ctx, {
+      reason: "清理验证数据",
+      database: "战投_公安垂域大模型",
+      sql: "delete from early_warning where id = 1",
+      type: "postgresql",
+    });
+    assert.equal(ok, true);
+    assert.equal(customCalled, false, "pi web 不该走 custom（否则弹窗变成裸 ANSI 面板）");
+    assert.ok(message.includes("> **📝 执行理由**：清理验证数据"), message);
     assert.ok(message.includes("```sql"), message);
   });
 });
