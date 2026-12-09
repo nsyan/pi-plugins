@@ -180,15 +180,67 @@ export interface SearchHit {
   field: "name" | "firstMessage" | "cwd";
 }
 
-/** 索引内搜索：只查名称/首条/项目路径（大小写不敏感） */
-export function searchIndex(entries: IndexEntry[], keyword: string): SearchHit[] {
-  const k = keyword.trim().toLowerCase();
-  if (!k) return [];
+/** 搜索查询的解析结果：多个词 AND，可选字段限定。 */
+export interface SearchQuery {
+  /** 全部词（小写），必须都命中同一个字段才算命中（AND） */
+  terms: string[];
+  /** 只看这些字段；缺省 = name + firstMessage + cwd */
+  fields?: Array<"name" | "firstMessage" | "cwd">;
+  /** 只看置顶 */
+  pinnedOnly?: boolean;
+}
+
+/**
+ * 解析搜索表达式：
+ *   `部署 回归`        → 两个词 AND
+ *   `@name 风险`       → 只在会话名里搜
+ *   `@path pi-plugins` → 只在项目路径里搜
+ *   `@first 白名单`    → 只在首条消息里搜
+ *   `is:pinned 部署`   → 只看置顶会话
+ * 解析不了的 `@xxx` 当普通词处理（不静默丢词）。
+ */
+export function parseSearchQuery(raw: string): SearchQuery {
+  const q: SearchQuery = { terms: [] };
+  for (const tok of raw.trim().split(/\s+/).filter(Boolean)) {
+    const low = tok.toLowerCase();
+    if (low === "is:pinned" || low === "pinned:true") {
+      q.pinnedOnly = true;
+      continue;
+    }
+    const m = /^@(name|first|path):?(.*)$/i.exec(tok);
+    if (m) {
+      const field = m[1].toLowerCase() === "name" ? "name" : m[1].toLowerCase() === "path" ? "cwd" : "firstMessage";
+      q.fields = q.fields ?? [];
+      if (!q.fields.includes(field)) q.fields.push(field);
+      if (m[2]) q.terms.push(m[2].toLowerCase());
+      continue;
+    }
+    q.terms.push(low);
+  }
+  return q;
+}
+
+/** 单条是否命中：所有词都要在**同一个**字段里出现（避免「部署」在名字、「回归」在首条也凑成命中）。 */
+function matchEntry(entry: IndexEntry, q: SearchQuery): SearchHit | undefined {
+  const fields = q.fields ?? (["name", "firstMessage", "cwd"] as const);
+  for (const f of fields) {
+    const v = (f === "name" ? entry.name ?? "" : f === "cwd" ? entry.cwd : entry.firstMessage).toLowerCase();
+    if (!v) continue;
+    if (q.terms.every((t) => v.includes(t))) return { entry, field: f };
+  }
+  return undefined;
+}
+
+/** 索引内搜索：多词 AND + 可选字段限定（大小写不敏感） */
+export function searchIndex(entries: IndexEntry[], keyword: string | SearchQuery): SearchHit[] {
+  const q = typeof keyword === "string" ? parseSearchQuery(keyword) : keyword;
+  // 只有 `is:pinned` 没有关键词时列出全部（调用方再按 pinned 过滤）；
+  // 连 pinnedOnly 都没有（空串/纯空白）→ 空结果，与旧行为一致（调用方本来就该在无关键词时不调它）。
+  if (q.terms.length === 0) return q.pinnedOnly ? entries.map((entry) => ({ entry, field: "name" as const })) : [];
   const hits: SearchHit[] = [];
   for (const entry of entries) {
-    if (entry.name?.toLowerCase().includes(k)) hits.push({ entry, field: "name" });
-    else if (entry.firstMessage.toLowerCase().includes(k)) hits.push({ entry, field: "firstMessage" });
-    else if (entry.cwd.toLowerCase().includes(k)) hits.push({ entry, field: "cwd" });
+    const hit = matchEntry(entry, q);
+    if (hit) hits.push(hit);
   }
   return hits;
 }
@@ -223,6 +275,49 @@ export function displayName(entry: IndexEntry | undefined, sessionPath?: string)
 /** 当前项目下的会话，按修改时间倒序（/sessions 默认视图） */
 export function listByCwd(entries: IndexEntry[], cwd: string): IndexEntry[] {
   return entries.filter((e) => e.cwd === cwd).sort((a, b) => (b.modified ?? "").localeCompare(a.modified ?? ""));
+}
+
+/** 时间分桶：今天 / 昨天 / 本周 / 本月 / 更早。用于把长列表切成可扫的段。 */
+export type TimeBucket = "today" | "yesterday" | "week" | "month" | "earlier";
+
+export const TIME_BUCKET_LABEL: Record<TimeBucket, string> = {
+  today: "今天",
+  yesterday: "昨天",
+  week: "本周",
+  month: "本月",
+  earlier: "更早",
+};
+
+/**
+ * 按 modified 落到时间桶。
+ * 用本地日历日而不是「24 小时前」：用户说「今天」指的是日历上的今天。
+ */
+export function bucketOf(iso: string | undefined, now = Date.now()): TimeBucket {
+  if (!iso) return "earlier";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "earlier";
+  const n = new Date(now);
+  const startOfToday = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  const t = d.getTime();
+  const dayMs = 86_400_000;
+  if (t >= startOfToday) return "today";
+  if (t >= startOfToday - dayMs) return "yesterday";
+  if (t >= startOfToday - 6 * dayMs) return "week";
+  if (t >= startOfToday - 29 * dayMs) return "month";
+  return "earlier";
+}
+
+/** 把已排序（modified 倒序）的条目切成时间桶，保持桶内原顺序，空桶丢弃。 */
+export function groupByTime(entries: IndexEntry[], now = Date.now()): Array<{ bucket: TimeBucket; label: string; entries: IndexEntry[] }> {
+  const order: TimeBucket[] = ["today", "yesterday", "week", "month", "earlier"];
+  const m = new Map<TimeBucket, IndexEntry[]>();
+  for (const e of entries) {
+    const b = bucketOf(e.modified, now);
+    const list = m.get(b) ?? [];
+    list.push(e);
+    m.set(b, list);
+  }
+  return order.filter((b) => m.has(b)).map((b) => ({ bucket: b, label: TIME_BUCKET_LABEL[b], entries: m.get(b)! }));
 }
 
 /**

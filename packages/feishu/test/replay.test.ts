@@ -47,14 +47,15 @@ test("chat 视图不展开工具结果；full 视图展开并截断", () => {
   assert.ok(fullMd.length < 2000);
 });
 
-test("thinking 视图展开 reasoning，chat 视图不展开", () => {
+test("思考内容一律不渲染（thinking 视图已移除），只留正文", () => {
   const items = buildReplayDoc({
     branchEntries: [assistant("a1", "u0", [{ type: "thinking", thinking: "我需要先看调用方" }, { type: "text", text: "结论如下" }])],
   });
   assert.equal(items.length, 1);
+  // reasoning 字段还在（会话文件里本就有），但任何视图都不展开
   assert.equal(items[0].reasoning, "我需要先看调用方");
   assert.equal(renderItemMarkdown(items[0], "chat").includes("我需要先看调用方"), false);
-  assert.equal(renderItemMarkdown(items[0], "thinking").includes("我需要先看调用方"), true);
+  assert.equal(renderItemMarkdown(items[0], "full").includes("我需要先看调用方"), false);
 });
 
 test("装饰条目渲染为横幅：模型/思考/标签/压缩", () => {

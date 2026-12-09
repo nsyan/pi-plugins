@@ -166,8 +166,18 @@ export class OwnershipRegistry {
     });
   }
 
-  /** daemon 想写 sessionPath 的仲裁结论 */
-  canTakeOver(sessionPath: string): { ok: boolean; reason?: string; entry?: OwnershipEntry } {
+  /**
+   * daemon 想写 sessionPath 的仲裁结论。
+   *
+   * `force` 的语义：用户**明确要求接管**（在飞书里点了「接管」按钮 / 发了一条消息）。
+   * 默认（false）只用于「被动检查」——比如打开列表、刷新状态。
+   *
+   * 为什么要有 force：核心场景是「电脑上跑着，人离开，手机上接着聊」。
+   * 这时候 pi-web 的进程必然还活着（浏览器标签没关），如果不分「被动查看」与
+   * 「用户主动接管」，手机就永远进不去。风险由调用方承担：接管后 pi-web 那边
+   * 的上下文会失步，但会话文件是同一份，下次它在写之前也会走同一套 resync。
+   */
+  canTakeOver(sessionPath: string, opts: { force?: boolean } = {}): { ok: boolean; reason?: string; entry?: OwnershipEntry } {
     const e = this.get(sessionPath);
     if (!e) return { ok: true };
     if (e.owner === "daemon" && e.pid === this.#selfPid) return { ok: true, entry: e };
@@ -179,9 +189,26 @@ export class OwnershipRegistry {
       return { ok: true, entry: e };
     }
 
+    // 用户明确要求接管 → 放行（占用登记由调用方随后覆盖成本进程）。
+    if (opts.force) return { ok: true, entry: e };
+
     if (e.owner === "tui" && (!e.app || e.app === "pi")) {
       return { ok: false, reason: "该会话正在终端运行，请先在终端 /exit 或切换会话", entry: e };
     }
+    // 提示语必须指向**用户真正能去的地方**：他在 pi-web 里，叫他去终端 /exit 是没用的。
     return { ok: false, reason: `该会话正被 ${e.app ?? e.owner ?? "其他运行时"}(pid ${e.pid}) 使用`, entry: e };
+  }
+
+  /**
+   * 给用户看的「怎么释放占用」指引。
+   * 以前卡片上一律写「终端 /exit 后释放占用」，而实际占用者是 pi-web 时这句话完全没用（用户不在终端）。
+   */
+  static releaseHint(entry?: OwnershipEntry): string {
+    if (!entry) return "";
+    const app = entry.app ?? entry.owner ?? "其他运行时";
+    if (app === "pi-web") return "去 pi-web 把那个会话关掉（或在那边 /exit），占用就会释放；下一条消息会自动接管。";
+    if (entry.owner === "tui" || app === "pi") return "在终端那个 pi 会话里 /exit 或切走，占用就会释放；下一条消息会自动接管。";
+    if (app === "pi-feishu") return "是另一个飞书 daemon 实例占着它（可能正在跑），等它这轮跑完或重启 daemon。";
+    return `等 ${app}(pid ${entry.pid ?? "?"}) 释放；下一条消息会自动接管。`;
   }
 }

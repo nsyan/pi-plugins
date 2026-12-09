@@ -18,7 +18,7 @@
  * 找不到时抛出可执行的修复提示，而不是一个光秃秃的 ERR_MODULE_NOT_FOUND。
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -183,4 +183,16 @@ function findPackageRoot(start: string): string | undefined {
     dir = parent;
   }
   return undefined;
+}
+
+/**
+ * 定位宿主的 `dist/bundle/cli.js`（起子进程用，如 `pi --export`）。
+ * 与 hostVersion 同源：都从 resolveHostPackageDir 出发，保证与 SDK 同版。
+ */
+export function resolvePiCli(env: NodeJS.ProcessEnv = process.env): string {
+  const dir = resolveHostPackageDir(env);
+  if (!dir) throw new Error("找不到宿主 pi 包（设置 PI_PACKAGE_DIR 或 npm i -g @earendil-works/pi-coding-agent）");
+  const p = join(dir, "dist", "bundle", "cli.js");
+  accessSync(p, constants.F_OK);
+  return p;
 }

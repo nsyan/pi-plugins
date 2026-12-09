@@ -13,8 +13,11 @@ import {
   CARD_PATCH_MIN_INTERVAL_MS,
   INDEX_DEBOUNCE_MS,
   LINK_NOTICE_FLAP_WINDOW_MS,
+  PROJECT_ROW_COMPONENTS,
   REPLAY_PAGE_BUDGET_BYTES,
+  SESSION_ROW_COMPONENTS,
   STREAM_BODY_BUDGET_BYTES,
+  listPageSize,
 } from "./core/constants.js";
 import { CardQueue, type QueuedCard } from "./core/card-queue.js";
 import { LinkNoticeState } from "./core/link-notice.js";
@@ -26,7 +29,7 @@ import { countPages, encodeCursor, decodeCursor, getPage } from "./core/paging.j
 import { BindState, Policy } from "./core/policy.js";
 import { loadBindState, saveBindState } from "./core/bind-code.js";
 import { buildReplayDoc, type ReplayItem, type ReplayView } from "./core/replay.js";
-import { displayName, groupByProject, listByCwd, orderByPinned, scanSessions, searchIndex, type IndexEntry, type ScanCache } from "./core/session-index.js";
+import { displayName, groupByProject, groupByTime, listByCwd, orderByPinned, parseSearchQuery, scanSessions, searchIndex, type IndexEntry, type ScanCache } from "./core/session-index.js";
 import { truncateBytes } from "./core/text.js";
 import { loadPinned, PI_WEB_STATE_FILE } from "./core/pi-web-state.js";
 import { createTransport } from "./feishu/transport.js";
@@ -36,7 +39,7 @@ import {
   buildBusyCard,
   buildCompletedCard,
   buildDialogCard,
-  buildMenuCard,
+  buildHomeCard,
   buildModelCard,
   buildProcessingCard,
   buildQueuedCard,
@@ -45,17 +48,17 @@ import {
   buildResumeCard,
   COMPLETED_OVERFLOW,
   esc,
-  MODEL_LEVELS,
+  trimToComponentBudget,
   type Button,
-  type MenuState,
+  type HomeState,
   type ProjectRow,
   type ResumeRow,
 } from "./cards/build.js";
 import { SessionHost, type HostedSession } from "./pi/session-host.js";
-import { OwnershipRegistry } from "./pi/ownership.js";
+import { OwnershipRegistry, type OwnershipEntry } from "./pi/ownership.js";
 import { SessionFingerprints } from "./pi/fingerprint.js";
 import { createExtensionUIHost } from "./pi/ui-context.js";
-import { DEFAULT_AGENT_DIR, defaultTrustLookup } from "./pi/sdk.js";import { exportSessionToHtml } from "./pi/export.js";
+import { DEFAULT_AGENT_DIR, defaultTrustLookup } from "./pi/sdk.js";
 
 /** 取 user 消息的纯文本（content 可能是 string 或内容块数组） */
 function messageText(message: any): string {
@@ -283,15 +286,6 @@ export class FeishuRuntime {
       return;
     }
 
-    // 「菜单 / menu」→ 按钮面板；「帮助 / help」→ 命令清单（两件事，不共用一张卡）
-    if (/^(菜单|menu)$/i.test(msg.content.trim())) {
-      await this.#showMenuCard(msg.chatId, msg.messageId);
-      return;
-    }
-    if (/^(帮助|help)$/i.test(msg.content.trim())) {
-      await this.#channel.send(msg.chatId, { card: buildHelpCard() }, { replyTo: msg.messageId });
-      return;
-    }
     const parsed = parseInbound(msg.content);
     if (parsed.kind === "command") await this.#runCommand(msg, parsed.command);
     else await this.#prompt(msg, parsed.text);
@@ -305,6 +299,8 @@ export class FeishuRuntime {
     switch (cmd.name) {
       case "help":
         return void (await reply({ card: buildHelpCard() }));
+      case "home":
+        return void (await this.#showHomeCard(chatId, msg.messageId));
       case "new": {
         const cwd = cmd.path ? expandPath(cmd.path, this.#cfg.defaultCwd) : this.#cfg.defaultCwd;
         if (!cwd || !existsSync(cwd)) return void (await reply({ text: `❌ 目录不存在：${cwd ?? "(未配置 defaultCwd，请 /new <路径>)"}` }));
@@ -354,16 +350,6 @@ export class FeishuRuntime {
       case "steer":
         this.#host.steer(chatId, cmd.text);
         return;
-      case "export": {
-        const b = this.#bindings.get(chatId);
-        if (!b || !existsSync(b.sessionPath)) return void (await reply({ text: "当前会话尚未落盘，无内容可导出" }));
-        try {
-          const html = await exportSessionToHtml(b.sessionPath);
-          return void (await reply({ text: `📄 已导出：${html}` })); // 文件消息上传 P1 #11
-        } catch (e) {
-          return void (await reply({ text: `❌ 导出失败：${(e as Error).message}` }));
-        }
-      }
       case "unknown":
       default:
         return void (await reply({ text: `未知命令。/help 查看清单` }));
@@ -388,8 +374,8 @@ export class FeishuRuntime {
 
   /**
    * 拿该会话的「活」host。绑定行在但池子空了（daemon 重启 / 空闲 dispose）时按绑定重新装配。
-   * 模型卡、菜单、回放等任何需要读会话状态的地方都必须先走这里 ——
-   * 否则会出现「菜单说已绑定、模型卡说没有绑定会话、下拉为空」的自相矛盾。
+   * 首页卡、模型卡、回放等任何需要读会话状态的地方都必须先走这里 ——
+   * 否则会出现「首页说已绑定、模型卡说没有绑定会话、下拉为空」的自相矛盾。
    */
   async #ensureHost(chatId: string): Promise<HostedSession | undefined> {
     const b = this.#bindings.get(chatId);
@@ -413,14 +399,20 @@ export class FeishuRuntime {
     await this.#ensureHost(chatId);
     // 前置检查（指纹/占用）在触发整轮之前——否则要先跑完才能知道被拒
     const pre = this.#host.precheck(chatId);
-    if (pre.status === "busy") return void (await this.#sendBusyCard(chatId, pre.reason ?? "会话被占用", text));
+    if (pre.status === "busy") return void (await this.#sendBusyCard(chatId, pre.reason ?? "会话被占用", text, b ? this.#host.ownershipOf(b.sessionPath) : undefined));
     if (pre.status === "wait") {
       // 别人正在写这个会话文件：不 resync（会读到半截 JSONL），只提示稍后重发。
       return void (await this.#channel.send(chatId, { text: `⚠️ ${pre.reason}` }, { replyTo: msg.messageId }));
     }
     if (pre.status === "resynced") {
+      // 别的运行时（终端 / pi-web）刚写过这个会话文件 → 按文件重开，然后**接着处理这条消息**。
+      //
+      // 以前这里直接 return「已同步，请重新发送」：用户得把同一句话打两遍。而这正是
+      // 「电脑上跑到一半、人离开、手机上接着聊」这个核心场景的第一条消息——让它丢一次，
+      // 等于手机接管根本不可用。
       await this.#host.resync(chatId);
-      return void (await this.#channel.send(chatId, { text: `⚠️ ${pre.reason}` }, { replyTo: msg.messageId }));
+      this.#log(`resynced ${chatId} from disk, continuing with inbound message`);
+      // 不 return：往下走正常发流式卡 + prompt（此时上下文已是文件里的最新内容）
     }
     const streaming = this.#host.get(chatId)?.session.isStreaming ?? false;
     let state = this.#activeStreams.get(chatId);
@@ -443,8 +435,10 @@ export class FeishuRuntime {
       state = { messageId: sent.messageId, text: "", toolLines: [], lastPush: 0, startedAt: this.#now(), stopped: false };
       this.#activeStreams.set(chatId, state);
     }
-    // 触发整轮（await 到 agent_settled 之后）；流式推进在 #onSessionEvent 里进行
-    await this.#host.prompt(chatId, text);
+    // 触发整轮（await 到 agent_settled 之后）；流式推进在 #onSessionEvent 里进行。
+    // force: 用户发消息 = 明确要求接管这个会话（「电脑上跑着，人走了，手机接着聊」）。
+    // 被动检查（列表/状态）不带 force，所以仍能看到「被谁占着」。
+    await this.#host.prompt(chatId, text, undefined, { force: true });
   }
 
   #onSessionEvent(key: string, event: any): void {
@@ -556,7 +550,7 @@ export class FeishuRuntime {
       .catch((e) => this.#log(`cancel queued card failed: ${(e as Error)?.message}`));
   }
 
-  /** 菜单/副标题里的项目名 */
+  /** 首页/副标题里的项目名 */
   #projectLabel(chatId: string): string {
     const cwd = this.#bindings.get(chatId)?.cwd ?? this.#cfg.defaultCwd;
     return cwd ? basename(cwd) : "pi";
@@ -615,6 +609,33 @@ export class FeishuRuntime {
         if (s.patchFailures === 1) this.#log(`stream patch failed (${s.patchFailures}): ${(e as Error)?.message}`);
       });
     }, wait);
+  }
+
+  /**
+   * 卡片还挂着「停止生成」但其实已经跑完了：就地把它改成已完成。
+   *
+   * 为什么会走到这：`agent_settled` 是收尾的唯一触发点，但它可能丢（daemon 重启、
+   * 事件在订阅前就派发完、followUp 窗口里被 clearTimeout 后没有新事件）。一旦丢了，
+   * 卡片就永远停在「处理中」，用户点「停止生成」什么也不会发生——看起来像按钮坏了。
+   * 用户点停止 = 明确的「我认为它在跑」信号；此时如果 SDK 说没在跑，就以 SDK 为准收尾。
+   */
+  async #healStuckCard(chatId: string, messageId: string): Promise<void> {
+    this.#log(`stop on non-streaming card: healing ${messageId}`);
+    const b = this.#bindings.get(chatId);
+    const title = b ? displayName(this.#index.find((e) => e.path === b.sessionPath), b.sessionPath) : undefined;
+    try {
+      await this.#channel.updateCard(
+        messageId,
+        buildCompletedCard({
+          subtitle: title ? `${basename(b!.cwd)} · 已结束` : "已结束",
+          markdown: "（这一轮已经结束了，卡片状态没跟上，已修正）\n\n如果还要继续，直接发消息就行。",
+          sessionId: b?.sessionPath ?? "",
+          overflow: COMPLETED_OVERFLOW,
+        }),
+      );
+    } catch (e) {
+      this.#log(`heal card failed: ${(e as Error)?.message}`);
+    }
   }
 
   /** 处理中/已完成卡的副标题：项目 · 耗时 · 工具次数（设计稿 ④） */
@@ -689,8 +710,8 @@ export class FeishuRuntime {
     const chatId = evt.chatId;
     switch (a) {
       case "overflow_menu": {
-        // 折叠按钮组的选项值形如 "cmd:name"；旧卡片里还有 "cmd:forget"
-        const picked = String(value.option ?? "").replace(/^cmd:forget$/, "cmd:unbind");
+        // 折叠按钮组的选项值形如 "cmd:name"
+        const picked = String(value.option ?? "");
         const [kind, name] = picked.split(":");
         if (kind !== "cmd" || !name) return;
         await this.#runMenuCommand(chatId, evt.messageId, op, name);
@@ -701,15 +722,24 @@ export class FeishuRuntime {
         return;
       case "stop": {
         const st = this.#activeStreams.get(chatId);
+        const streaming = this.#host.get(chatId)?.session.isStreaming ?? false;
+        if (st && st.stopped) return; // 连点：已经在收尾了
+        if (!st && !streaming) {
+          // 已经跑完了但卡片还挂着「停止生成」——这不是用户的问题，是我们的状态没跟上。
+          // 直接把那张卡就地改成已完成（拿 messageId 就是刚点的这张），别让用户以为点了没反应。
+          await this.#healStuckCard(chatId, evt.messageId);
+          return;
+        }
         if (st) {
           st.stopped = true;
           if (st.settleTimer) clearTimeout(st.settleTimer);
-          // 兜底：abort 后若 SDK 不再发 agent_settled（如 run 尚未真正开始），5s 后强制收尾
-          setTimeout(() => {
-            if (this.#activeStreams.get(chatId) === st) void this.#finishStream(chatId, st, true);
-          }, 5000);
+          if (st.pushTimer) clearTimeout(st.pushTimer);
         }
         await this.#host.abort(chatId);
+        // 立刻收尾，**不等** agent_settled：它可能压根不会再来（run 还没真正开始就 abort）。
+        // 以前靠 5s 定时器兜底，用户点完要盯着一张「处理中」卡等 5 秒，像按钮坏了。
+        // #finishStream 自带 `get(key) !== s` 守卫，重复调用是安全的。
+        if (st) void this.#finishStream(chatId, st, true);
         return;
       }
       case "help":
@@ -722,28 +752,20 @@ export class FeishuRuntime {
         await this.#channel.send(chatId, { text: `> ${value.text}` });
         await this.#dispatchUserText({ chatId, messageId: evt.messageId, senderId: op, content: String(value.text ?? ""), chatType: "p2p" } as NormalizedMessage, String(value.text ?? ""));
         return;
-      // 旧动作名兼容：改名（browse→replay / resume_*→sessions_*）前已发出的卡片还在用户手机上，
-      // 不兼容的话点下去静默无反应（飞书不会重发新卡片）。
-      case "browse":
-        await this.#replayTo(chatId, { view: (value.view as ReplayView) ?? "chat", cursor: value.cur, sid: value.sid, last: value.last === "1" });
-        return;
       case "replay":
         await this.#replayTo(chatId, { view: (value.view as ReplayView) ?? "chat", cursor: value.cur, sid: value.sid, last: value.last === "1" });
         return;
-      case "resume_page":
       case "sessions_page": {
         // 第 2 级翻页：cwd 形如 p:<cwd> | p:__all__（__all__ = 「最近」跨项目视图）
         const picked = String(value.cwd ?? "");
         await this.#showSessions(chatId, value.kw || undefined, picked || "p:__all__", Number(value.page ?? 0));
         return;
       }
-      case "resume_projects":
       case "sessions_projects": {
         // 第 1 级：项目列表（翻页 / 从第 2 级返回）
         await this.#showProjects(chatId, value.kw || undefined, Number(value.page ?? 0));
         return;
       }
-      case "resume_project":
       case "sessions_project": {
         // 项目行点击 / 行内「进入」：值形如 p:<cwd> 或 p:__all__
         const picked = String(value.cwd ?? "");
@@ -754,13 +776,7 @@ export class FeishuRuntime {
       case "model_pick": {
         const picked = String(value.option ?? "");
         if (!picked.startsWith("m:")) return;
-        await this.#setModel(chatId, picked.slice(2), undefined, evt.messageId);
-        return;
-      }
-      case "thinking_pick": {
-        const picked = String(value.option ?? "");
-        if (!picked.startsWith("l:")) return;
-        await this.#setModel(chatId, "", picked.slice(2), evt.messageId);
+        await this.#setModel(chatId, picked.slice(2), evt.messageId);
         return;
       }
       case "clear_queue": {
@@ -770,6 +786,34 @@ export class FeishuRuntime {
         await this.#channel.send(chatId, { text: n ? `已清空 ${n} 条排队消息（含插话）。` : "没有排队消息。" });
         return;
       }
+      case "takeover": {
+        // 用户明确点「接管并发送」：强制拿到会话（不管 pi-web / 终端是否还活着），然后发暂存文本
+        const pending = this.#pendingSends.take(chatId);
+        // 绑定行可能还没落盘（新一轮刚起），以 host 池里的活会话为准
+        const b = this.#bindings.get(chatId);
+        const live = this.#host.get(chatId);
+        const target = b ?? (live ? { sessionPath: live.sessionPath, cwd: live.cwd, updatedAt: "" } : undefined);
+        if (!target) return void (await this.#channel.send(chatId, { text: "当前没有绑定会话，先 /sessions 选一个。" }));
+        this.#log(`takeover requested for ${target.sessionPath}`);
+        // 释放本地池里那份（可能已失效的）会话，按文件强制重开
+        await this.#host.release(chatId);
+        try {
+          const hosted = await this.#host.bind(chatId, { cwd: target.cwd, sessionPath: target.sessionPath, force: true });
+          this.#bindings.set(chatId, { sessionPath: hosted.sessionPath, cwd: target.cwd, hadConversation: true });
+        } catch (e) {
+          return void (await this.#channel.send(chatId, { text: `❌ 接管失败：${(e as Error).message}` }));
+        }
+        if (!pending) {
+          return void (await this.#channel.send(chatId, { text: "✅ 已接管这个会话，直接发消息即可继续。" }));
+        }
+        if (pending.expired) {
+          return void (await this.#channel.send(chatId, { text: "✅ 已接管。但暂存的那条已过期（30 分钟），请重新发送。" }));
+        }
+        return void (await this.#dispatchUserText(
+          { chatId, messageId: evt.messageId, senderId: op, content: pending.text, chatType: "p2p" } as NormalizedMessage,
+          pending.text,
+        ));
+      }
       case "resend": {
         const pending = this.#pendingSends.take(chatId);
         if (!pending) return void (await this.#channel.send(chatId, { text: "没有可重发的暂存文本。" }));
@@ -778,7 +822,7 @@ export class FeishuRuntime {
         return;
       }
       case "open":
-        await this.#openSession(chatId, String(value.path));
+        await this.#openSession(chatId, String(value.path), undefined, value.force === "1");
         return;
       case "fork": {
         const hosted = this.#host.get(chatId);
@@ -787,7 +831,7 @@ export class FeishuRuntime {
       }
       case "fork_last": {
         // 「从这里重试」：回退到最后一条 user 消息之前（等价于终端里选中那条重发）。
-        // 之前是空实现，卡片上是个死按钮。
+        // 入口只在回放页的「从本页最后一条 user 消息继续」——完成卡上已不放这个按钮。
         const hosted = this.#host.get(chatId);
         if (!hosted) return void (await this.#channel.send(chatId, { text: "当前没有绑定会话" }));
         if (hosted.session.isStreaming) return void (await this.#channel.send(chatId, { text: "还在生成中，先 /stop 再重试" }));
@@ -803,7 +847,7 @@ export class FeishuRuntime {
         return;
       }
       case "model_set":
-        await this.#setModel(chatId, String(value.model ?? ""), value.level ? String(value.level) : undefined);
+        await this.#setModel(chatId, String(value.model ?? ""));
         return;
       case "trust_yes":
       case "trust_no":
@@ -815,7 +859,7 @@ export class FeishuRuntime {
 
   // ---------------- 列表 / 回放 / 模型 ----------------
 
-  /** 菜单/按钮共用：带参命令先开 input 对话框，其余直走 /runCommand */
+  /** 卡片按钮共用：带参命令先开 input 对话框，其余直走 /runCommand */
   async #runMenuCommand(chatId: string, messageId: string, op: string, name: string): Promise<void> {
     if (name === "name" || name === "steer") {
       const { promise } = this.#dialogs.open({
@@ -834,11 +878,11 @@ export class FeishuRuntime {
   }
 
   /**
-   * 菜单卡（动作面板 + 第一页项目列表）。
-   * 「菜单」是最高频入口，把项目直接铺在下面：一步进项目，不用先点「会话列表」。
-   * 项目多时只放前 5 个（卡片 30KB/200 组件预算），其余走「会话列表」分页。
+   * 首页卡（/home）：当前会话状态 + 快捷入口 + 最近 5 个项目。
+   * 把项目直接铺在下面：一步进项目，不用先点「会话列表」。
+   * 项目多时只放前 5 个（卡片组件预算），其余走「会话列表」分页。
    */
-  async #showMenuCard(chatId: string, replyTo?: string): Promise<void> {
+  async #showHomeCard(chatId: string, replyTo?: string): Promise<void> {
     this.#refreshIndex();
     const projects = groupByProject(this.#index);
     const ordered = [...projects.entries()].sort((a, b) => (b[1][0]?.modified ?? "").localeCompare(a[1][0]?.modified ?? ""));
@@ -854,15 +898,15 @@ export class FeishuRuntime {
     }));
     await this.#channel.send(
       chatId,
-      { card: buildMenuCard(this.#menuState(chatId), { rows, total: projects.size }) },
+      { card: buildHomeCard(this.#homeState(chatId), { rows, total: projects.size }) },
       replyTo ? { replyTo } : undefined,
     );
   }
 
-  /** 菜单卡的 header/状态块数据（设计稿 ①：当前会话 / 模型 / 绑定） */
-  #menuState(chatId: string): MenuState {
+  /** 首页卡的 header/状态块数据：当前会话 / 模型 / 绑定 */
+  #homeState(chatId: string): HomeState {
     // 会话名是 pi-web/终端会话文件里的 session_info，可能刚被「生成标题」改过：
-    // 先刷一次索引（带缓存 + 2s 节流，成本≈stat 一遍），保证菜单与侧栏标题一致。
+    // 先刷一次索引（带缓存 + 2s 节流，成本≈stat 一遍），保证首页与侧栏标题一致。
     this.#refreshIndex();
     const b = this.#bindings.get(chatId);
     const hosted = this.#host.get(chatId);
@@ -872,7 +916,6 @@ export class FeishuRuntime {
       // 会话名走 displayName：文件名是 <时间戳>_<uuid>，直接显示就是一串 id
       sessionName: b ? displayName(this.#index.find((e) => e.path === b.sessionPath), b.sessionPath) : undefined,
       model,
-      thinkingLevel: hosted?.session.thinkingLevel,
       bound: Boolean(b),
       streaming: hosted?.session.isStreaming ?? false,
     };
@@ -912,13 +955,14 @@ export class FeishuRuntime {
   }
 
   /**
-   * 第 1 级：项目列表（20 项/页）。
+   * 第 1 级：项目列表（每页行数按飞书 200 组件预算算，见 listPageSize）。
    * 排序 = 「有活跃会话的项目优先」：按该项目内最新会话的 mtime 倒序（groupByProject 已按此排好每组内部）。
    * 「最近」虚拟项目恒置顶：跨项目按 mtime 取前 N，覆盖「接上刚才那条」的高频场景。
    * 不用 select_static 装项目：本机实测 46 个项目，第三方实现约 50 个选项即失败。
    */
   async #showProjects(chatId: string, kw: string | undefined, page: number, replyTo?: string): Promise<void> {
-    const pageSize = 20;
+    // 页大小按飞书 200 组件上限算（实测一行项目 10 个组件，20 行 = 206 → 超限被拒）
+    const pageSize = listPageSize(PROJECT_ROW_COMPONENTS);
     const projects = groupByProject(this.#index);
     const pinned = this.#loadPinned();
     // 有活跃会话的项目优先：每组 list 已按 mtime 倒序，取首条比较
@@ -961,7 +1005,7 @@ export class FeishuRuntime {
     await this.#channel.send(
       chatId,
       {
-        card: buildProjectListCard({
+        card: trimToComponentBudget(buildProjectListCard({
           rows: slice,
           page,
           pages,
@@ -969,44 +1013,54 @@ export class FeishuRuntime {
           totalSessions: this.#index.length,
           keyword: kw,
           bindingName: this.#bindingLabel(chatId),
-        }),
+        })),
       },
       replyTo ? { replyTo } : undefined,
     );
   }
 
-  /** 第 2 级：某项目（或「最近」）的会话列表，20 条/页；lastList 存整页供 /switch #序号 */
+  /** 第 2 级：某项目（或「最近」）的会话列表，页大小按组件预算算；lastList 存整页供 /switch #序号 */
   async #showSessions(chatId: string, kw: string | undefined, projectValue: string, page: number, replyTo?: string): Promise<void> {
     const isAll = projectValue === "p:__all__";
     const cwd = isAll ? undefined : projectValue.replace(/^p:/, "");
     const all = isAll ? this.#index : cwd ? listByCwd(this.#index, cwd) : this.#index;
     const pinned = this.#loadPinned();
-    const hits = orderByPinned(kw ? searchIndex(all, kw).map((h) => h.entry) : all, pinned);
+    const q = kw ? parseSearchQuery(kw) : undefined;
+    let base = q ? searchIndex(all, q).map((h) => h.entry) : all;
+    // is:pinned → 只看置顶（置顶集来自 pi-web 的只读桥）
+    if (q?.pinnedOnly) base = base.filter((e) => pinned.has(e.id));
+    const hits = orderByPinned(base, pinned);
     if (kw && hits.length === 0) {
       // 命中 0 条时不要给一张空卡：直接说清搜了哪些字段、去哪看全部。
       return void (await this.#channel.send(
         chatId,
-        { text: `没搜到「${kw}」。/sessions 关键词 只查索引字段（会话名 / 首条消息 / 项目路径），不含对话全文。\n发 /sessions 看全部项目，或 /sessions all 看最近会话。` },
+        { text: `没搜到「${kw}」。\n\n搜索只查索引字段（会话名 / 首条消息 / 项目路径），不含对话全文。\n可用语法：\n\`@name 风险\` 只搜会话名 · \`@path pi-plugins\` 只搜项目路径 · \`@first 白名单\` 只搜首条消息 · \`is:pinned 部署\` 只看置顶\n多个词是 AND（\`部署 回归\` = 两个词都要命中）。` },
         replyTo ? { replyTo } : undefined,
       ));
     }
-    const pageSize = 20;
+    // 页大小按飞书 200 组件上限算（实测一行会话 10 个组件，20 行 = 213 → 超限被拒）
+    const pageSize = listPageSize(SESSION_ROW_COMPONENTS);
     const slice = hits.slice(page * pageSize, page * pageSize + pageSize);
     const binding = this.#bindings.get(chatId);
     const current = binding?.sessionPath;
     const projectLabel = isAll ? "最近（全部项目）" : basename(cwd ?? "") || "当前项目";
 
+    // 单行紧凑模式：只留「标题 + 时间」。条数/分支/压缩数不进列表——
+    // 一屏从 17 行涨到 24 行，手机上好扫；要细节点进回放看。
+    // 分页要按「分段后」的行来算，否则分段头会把卡片顶超组件上限。
+    // 分组本身不改变条目顺序（modified 倒序），所以分页边界与分组前一致。
+    const groupOf = new Map<string, string>();
+    for (const g of groupByTime(hits, this.#now())) for (const e of g.entries) groupOf.set(e.path, g.label);
+
     const rows: ResumeRow[] = slice.map((e) => ({
       id: e.id,
       path: e.path,
+      group: groupOf.get(e.path),
       // || 而不是 ??：firstMessage 为空串时也要兜底（否则列表出现空白标题）
       title: e.name || (e.firstMessage ? e.firstMessage.slice(0, 30) : "（未命名）"),
       meta: [
-        pinned.has(e.id) ? "📌 置顶" : "",
+        pinned.has(e.id) ? "📌" : "",
         this.#dayLabel(e.modified),
-        `${e.messageCount} 条`,
-        e.branchCount ? `${e.branchCount} 个分支` : "",
-        e.compactionCount ? `已压缩 ${e.compactionCount}` : "",
         e.path === current ? "绑定中" : "",
         isAll ? basename(e.cwd) : "",
       ]
@@ -1020,7 +1074,7 @@ export class FeishuRuntime {
     await this.#channel.send(
       chatId,
       {
-        card: buildResumeCard({
+        card: trimToComponentBudget(buildResumeCard({
           projectLabel: kw ? `${projectLabel} · 关键词 ${kw}` : projectLabel,
           projectValue,
           total: hits.length,
@@ -1029,7 +1083,7 @@ export class FeishuRuntime {
           pages,
           keyword: kw,
           bindingName: this.#bindingLabel(chatId),
-        }),
+        })),
       },
       replyTo ? { replyTo } : undefined,
     );
@@ -1050,17 +1104,40 @@ export class FeishuRuntime {
     await this.#openSession(msg.chatId, path, msg.messageId);
   }
 
-  async #openSession(chatId: string, path: string, replyTo?: string): Promise<void> {
+  async #openSession(chatId: string, path: string, replyTo?: string, force = false): Promise<void> {
     const entry = this.#index.find((e) => e.path === path);
     if (!entry) return void (await this.#channel.send(chatId, { text: "会话不在索引中（可能刚被删除）" }, replyTo ? { replyTo } : undefined));
     await this.#cancelQueued(chatId, "已切换会话，排队消息不再执行");
     await this.#host.release(chatId);
     try {
-      const hosted = await this.#host.bind(chatId, { cwd: entry.cwd, sessionPath: entry.path });
+      const hosted = await this.#host.bind(chatId, { cwd: entry.cwd, sessionPath: entry.path, force });
       this.#bindings.set(chatId, { sessionPath: hosted.sessionPath, cwd: entry.cwd, name: entry.name, hadConversation: true });
       await this.#channel.send(chatId, { card: buildCard({ title: "已切换", tone: "green", markdown: `**${entry.name || entry.firstMessage.slice(0, 40) || "（未命名）"}**\n\`${entry.path.split("/").pop()}\`\n项目：\`${entry.cwd}\`\n\n直接发消息即可继续。`, buttons: [{ text: "回放这个会话", action: "replay", args: { sid: entry.id } }] }) }, replyTo ? { replyTo } : undefined);
     } catch (e) {
-      await this.#channel.send(chatId, { text: `❌ ${(e as Error).message}` }, replyTo ? { replyTo } : undefined);
+      const msg = (e as Error).message;
+      // 被占用不是错误，是「这一刻不能写」——回放是只读的，必须给一条出路，
+      // 否则用户只看到一行红字，连历史对话都翻不了（实际反馈过）。
+      const owned = this.#host.ownershipOf(entry.path);
+      if (owned) {
+        return void (await this.#channel.send(
+          chatId,
+          {
+            card: buildCard({
+              title: "这个会话正在别处使用",
+              tone: "orange",
+              markdown: `**${entry.name || entry.firstMessage.slice(0, 40) || "（未命名）"}**\n${msg}\n\n${OwnershipRegistry.releaseHint(owned)}`,
+              buttons: [
+                { text: "只读查看", action: "replay", args: { sid: entry.id } },
+                // 「电脑上跑着、人走了、手机接着聊」——必须有主动接管的入口
+                { text: "接管这个会话", action: "open", args: { path: entry.path, force: "1" }, type: "primary" },
+              ],
+              note: "回放是只读的，不会和那边抢写入；接管会把会话拿到飞书这边继续。",
+            }),
+          },
+          replyTo ? { replyTo } : undefined,
+        ));
+      }
+      await this.#channel.send(chatId, { text: `❌ ${msg}` }, replyTo ? { replyTo } : undefined);
     }
   }
 
@@ -1094,8 +1171,8 @@ export class FeishuRuntime {
     const prev = this.#cursorOfPage(items, pageNo - 2, po);
     if (prev !== undefined && pageNo > 1) buttons.push({ text: "上一页", action: "replay", args: { sid: opts.sid ?? "", path, cur: prev, view: opts.view } });
     if (page.hasNext) buttons.push({ text: "下一页", action: "replay", args: { sid: opts.sid ?? "", path, cur: page.nextCursor ?? "", view: opts.view }, type: "primary" });
-    for (const v of ["chat", "full", "thinking"] as ReplayView[]) {
-      if (v !== opts.view) buttons.push({ text: v === "chat" ? "对话" : v === "full" ? "完整" : "思考", action: "replay", args: { path, view: v, cur: cursor ?? "" } });
+    for (const v of ["chat", "full"] as ReplayView[]) {
+      if (v !== opts.view) buttons.push({ text: v === "chat" ? "对话" : "完整", action: "replay", args: { path, view: v, cur: cursor ?? "" } });
     }
     if (forkEntry) buttons.push({ text: "➕ 从本页最后一条 user 消息继续", action: "fork", args: { entry: forkEntry } });
     const shown = buttons;
@@ -1198,14 +1275,12 @@ export class FeishuRuntime {
     return buildModelCard({
       models,
       currentModel,
-      levels: [...MODEL_LEVELS],
-      currentLevel: hosted?.session.thinkingLevel,
       bound: Boolean(hosted),
     });
   }
 
   /** 选择即生效（无「应用」）：写入会话后 patch 同一张卡刷新副标题与下拉初始值 */
-  async #setModel(chatId: string, model: string, level?: string, messageId?: string): Promise<void> {
+  async #setModel(chatId: string, model: string, messageId?: string): Promise<void> {
     const hosted = this.#host.get(chatId);
     if (!hosted) return void (await this.#channel.send(chatId, { text: "当前没有绑定会话" }));
     try {
@@ -1215,11 +1290,10 @@ export class FeishuRuntime {
         if (!m) throw new Error(`模型不可用：${model}`);
         await hosted.session.setModel(m);
       }
-      if (level) await hosted.session.setThinkingLevel(level as any);
       if (messageId) {
         await this.#channel.updateCard(messageId, await this.#modelCard(chatId));
       } else {
-        await this.#channel.send(chatId, { text: `✅ 已切换 ${model || "模型不变"} / ${level ?? hosted.session.thinkingLevel}` });
+        await this.#channel.send(chatId, { text: `✅ 已切换模型：${model}` });
       }
     } catch (e) {
       await this.#channel.send(chatId, { text: `❌ ${(e as Error).message}` });
@@ -1245,10 +1319,18 @@ export class FeishuRuntime {
 
   // ---------------- 占用卡 ----------------
 
-  async #sendBusyCard(chatId: string, reason: string, preview?: string): Promise<void> {
-    // 用户刚打的文本服务端暂存（#12）：不放按钮 value（长文本撑爆 30KB），点「重发这条」再取
+  async #sendBusyCard(chatId: string, reason: string, preview?: string, owned?: OwnershipEntry): Promise<void> {
+    // 用户刚打的文本服务端暂存（#12）：不放按钮 value（长文本撑爆 30KB），点「接管」再取
     if (preview) this.#pendingSends.set(chatId, preview);
-    await this.#channel.send(chatId, { card: buildBusyCard({ reason, preview, resendAction: preview ? "resend" : undefined }) });
+    await this.#channel.send(chatId, {
+      card: buildBusyCard({
+        reason,
+        preview,
+        resendAction: preview ? "takeover" : undefined,
+        hint: OwnershipRegistry.releaseHint(owned),
+        canTakeover: Boolean(owned),
+      }),
+    });
   }
 
   /** setup 在终端生成的绑定码（bind-code.json，0600）→ 恢复到 Policy；provisioning 期每次校验后写回计数 */

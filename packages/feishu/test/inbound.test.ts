@@ -25,14 +25,14 @@ test("/sessions：scope 与关键词解析；关键词直出命中列表", () =>
   assert.deepEqual(parseInbound("/sessionscurrently"), { kind: "command", command: { name: "unknown", raw: "/sessionscurrently" } });
 });
 
-test("旧命令名仍是别名：/resume /browse /forget 不失效", () => {
-  assert.deepEqual((parseInbound("/resume") as any).command, { name: "sessions" });
-  assert.deepEqual((parseInbound("/resume all") as any).command, { name: "sessions", scope: "all" });
-  assert.deepEqual((parseInbound("/resume 部署") as any).command, { name: "sessions", keyword: "部署" });
-  assert.deepEqual((parseInbound("/browse full") as any).command, { name: "replay", view: "full" });
-  assert.deepEqual((parseInbound("/forget") as any).command, { name: "unbind" });
-  // 大小写也要落到别名上
-  assert.deepEqual((parseInbound("/RESUME") as any).command, { name: "sessions" });
+test("不留任何兜底：旧命令名一律报未知命令", () => {
+  // 改名就改彻底——旧写法直接报未知，用户看 /help 就知道新写法。
+  // 留别名会让「命令名 = 动作」这条原则失效（/resume 到底出会话列表还是恢复？）。
+  for (const old of ["/resume", "/browse", "/forget", "/menu"]) {
+    assert.equal((parseInbound(old) as any).command.name, "unknown", `${old} 不该再被识别`);
+  }
+  // 大小写归一仍然保留（这是输入容错，不是别名）
+  assert.deepEqual(parseInbound("/SESSIONS"), { kind: "command", command: { name: "sessions" } });
 });
 
 test("/switch /name /replay 参数", () => {
@@ -46,23 +46,23 @@ test("/switch /name /replay 参数", () => {
 });
 
 test("无参命令与 /steer /help；未知命令", () => {
-  for (const c of ["stop", "unbind", "export", "model", "help"]) {
+  for (const c of ["stop", "unbind", "model", "help", "home"]) {
     assert.deepEqual(parseInbound(`/${c}`), { kind: "command", command: { name: c } });
   }
   assert.deepEqual(parseInbound("/steer 先别动测试"), { kind: "command", command: { name: "steer", text: "先别动测试" } });
   assert.deepEqual(parseInbound("/foo"), { kind: "command", command: { name: "unknown", raw: "/foo" } });
 });
 
-test("中文别名：/项目 走会话列表，/回放 只读，/新建 建会话", () => {
-  assert.deepEqual(parseInbound("/项目"), { kind: "command", command: { name: "sessions" } });
-  assert.deepEqual(parseInbound("/项目 部署"), { kind: "command", command: { name: "sessions", keyword: "部署" } });
-  assert.deepEqual(parseInbound("/会话列表"), { kind: "command", command: { name: "sessions" } });
-  assert.deepEqual(parseInbound("/回放 full"), { kind: "command", command: { name: "replay", view: "full" } });
-  assert.deepEqual(parseInbound("/新建 /tmp/x"), { kind: "command", command: { name: "new", path: "/tmp/x" } });
-  assert.deepEqual(parseInbound("/停止"), { kind: "command", command: { name: "stop" } });
-  assert.deepEqual(parseInbound("/解绑"), { kind: "command", command: { name: "unbind" } });
-  // 英文新名不受影响
+test("中文别名已全部移除：/菜单 /项目 这类输入不再被识别", () => {
+  // 中文命令一律 unknown —— 只有「斜杠 + 英文单词」一种写法
+  for (const cn of ["/菜单", "/帮助", "/项目", "/项目列表", "/会话列表", "/回放", "/新建", "/停止", "/解绑", "/模型", "/思考", "/命名", "/切换", "/插话", "/导出", "/首页", "/resume", "/browse", "/forget", "/menu"]) {
+    assert.equal((parseInbound(cn) as any).command.name, "unknown", `${cn} 不应再被识别`);
+  }
+  // 纯文本「菜单」「帮助」也不再拦截，会当成对话发出去
+  assert.deepEqual(parseInbound("菜单"), { kind: "text", text: "菜单" });
+  assert.deepEqual(parseInbound("帮助"), { kind: "text", text: "帮助" });
+  // 英文命令照常
   assert.deepEqual(parseInbound("/sessions"), { kind: "command", command: { name: "sessions" } });
-  // 未知命令仍报 unknown
-  assert.equal((parseInbound("/瞎写") as any).command.name, "unknown");
+  assert.deepEqual(parseInbound("/home"), { kind: "command", command: { name: "home" } });
+  assert.deepEqual(parseInbound("/help"), { kind: "command", command: { name: "help" } });
 });

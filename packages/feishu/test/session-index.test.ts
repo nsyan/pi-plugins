@@ -3,7 +3,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { decodeSessionDir, displayName, groupByProject, listByCwd, parseSessionFile, scanSessions, searchIndex } from "../src/core/session-index";
+import {
+  bucketOf,
+  decodeSessionDir,
+  displayName,
+  groupByProject,
+  groupByTime,
+  listByCwd,
+  parseSearchQuery,
+  parseSessionFile,
+  scanSessions,
+  searchIndex,
+} from "../src/core/session-index";
 
 function writeSession(root: string, dir: string, file: string, lines: unknown[]): string {
   const d = join(root, dir);
@@ -158,4 +169,47 @@ test("displayName：会话文件名（<时间戳>_<uuid>）不直接露给用户
   assert.equal(displayName(mk({}), "/p/我的会话.jsonl"), "我的会话");
   // 未绑定
   assert.equal(displayName(undefined, undefined), "（未绑定）");
+});
+
+test("bucketOf：按本地日历日分桶（今天/昨天/本周/本月/更早）", () => {
+  const now = new Date(2026, 11, 9, 15, 0, 0).getTime(); // 2026-12-09 15:00 本地
+  const at = (y: number, m: number, d: number, h = 12) => new Date(y, m, d, h).toISOString();
+  assert.equal(bucketOf(at(2026, 11, 9), now), "today");
+  assert.equal(bucketOf(at(2026, 11, 9, 0), now), "today", "当天 00:00 仍算今天");
+  assert.equal(bucketOf(at(2026, 11, 8, 23), now), "yesterday");
+  assert.equal(bucketOf(at(2026, 11, 5), now), "week");
+  assert.equal(bucketOf(at(2026, 10, 20), now), "month");
+  assert.equal(bucketOf(at(2026, 9, 1), now), "earlier");
+  assert.equal(bucketOf(undefined, now), "earlier", "缺失时间归「更早」");
+  assert.equal(bucketOf("not-a-date", now), "earlier");
+});
+
+test("groupByTime：桶按时间序、桶内保持入参顺序、空桶不出现", () => {
+  const now = new Date(2026, 11, 9, 15).getTime();
+  const mk = (id: string, modified: string) => ({ id, path: `/p/${id}`, cwd: "/w", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, modified });
+  const entries = [mk("a", new Date(2026, 11, 9, 10).toISOString()), mk("b", new Date(2026, 11, 8, 10).toISOString()), mk("c", new Date(2026, 9, 1).toISOString())];
+  const g = groupByTime(entries, now);
+  assert.deepEqual(g.map((x) => x.label), ["今天", "昨天", "更早"], "本周/本月没有条目就不出现");
+  assert.deepEqual(g.map((x) => x.entries.map((e) => e.id)), [["a"], ["b"], ["c"]]);
+});
+
+test("parseSearchQuery + searchIndex：多词 AND、字段限定、is:pinned", () => {
+  const mk = (over: any) => ({ id: "s", path: "/p", cwd: "/w/proj", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, ...over });
+  const entries = [
+    mk({ id: "a", name: "部署回归清单", firstMessage: "无关", cwd: "/w/x" }),
+    mk({ id: "b", name: "别的", firstMessage: "做部署，然后跑回归", cwd: "/w/y" }),
+    mk({ id: "c", name: "只有部署", firstMessage: "回归在别处", cwd: "/w/z" }),
+    mk({ id: "d", name: "无关", firstMessage: "无关", cwd: "/w/pi-plugins" }),
+  ];
+  // 多词 AND 必须在同一字段内命中：a 的 name 含两词 → 命中；c 的名字只有「部署」、首条只有「回归」→ 不命中
+  assert.deepEqual(searchIndex(entries, "部署 回归").map((h) => h.entry.id), ["a", "b"]);
+  // 字段限定
+  assert.deepEqual(searchIndex(entries, "@name 部署").map((h) => h.entry.id), ["a", "c"]);
+  assert.deepEqual(searchIndex(entries, "@path pi-plugins").map((h) => h.entry.id), ["d"]);
+  assert.deepEqual(searchIndex(entries, "@first 回归").map((h) => h.entry.id), ["b", "c"], "c 的首条消息也含「回归」");
+  // 空查询：没有 is:pinned 时返回空（旧行为）
+  assert.deepEqual(searchIndex(entries, "   "), []);
+  // is:pinned 单独用 → 列出全部（由调用方按 pinned 过滤）
+  assert.equal(searchIndex(entries, "is:pinned").length, entries.length);
+  assert.equal(parseSearchQuery("is:pinned 部署").pinnedOnly, true);
 });

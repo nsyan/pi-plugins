@@ -11,14 +11,14 @@
  * 分支点横幅从树推导（≥2 子节点的条目），不依赖 branch_summary——飞书侧 {label} 分叉不产生摘要条目（§4.6）。
  */
 
-export type ReplayView = "chat" | "full" | "thinking";
+export type ReplayView = "chat" | "full";
 
 export interface ReplayItem {
   kind: "banner" | "user" | "assistant" | "tool";
   id: string;
   /** banner 文本 / 消息正文 / 工具行 */
   text: string;
-  /** assistant：thinking 视图展开 */
+  /** assistant 的思考内容：不渲染（thinking 视图已移除），仅保留字段供上层需要时读取 */
   reasoning?: string;
   /** tool：full 视图展开（截断 toolResultMaxChars） */
   resultText?: string;
@@ -90,7 +90,7 @@ function decorationText(e: any): string | undefined {
       return `⚙ 模型 → ${m}${e.thinkingLevel ? ` / ${e.thinkingLevel}` : ""}`;
     }
     case "thinking_level_change":
-      return `⚙ 思考强度 → ${e.thinkingLevel ?? ""}`;
+      return `⚙ 思考强度 → ${e.thinkingLevel ?? ""}`; // 会话文件里已有的历史条目照原样显示
     case "label":
       return e.label ? `🏷 ${e.label}` : undefined;
     case "branch_summary":
@@ -130,11 +130,7 @@ export function truncate(s: string, max: number): string {
 export function renderItemMarkdown(item: ReplayItem, view: ReplayView, toolResultMaxChars = 600): string {
   if (item.kind === "banner") return `> ${item.text}`;
   if (item.kind === "user") return `**👤 我**\n${item.text}`;
-  if (item.kind === "assistant") {
-    let s = `**🤖 Pi**\n${item.text}`;
-    if (view === "thinking" && item.reasoning) s += `\n>\n> 💭 ${item.reasoning.replace(/\n/g, "\n> ")}`;
-    return s;
-  }
+  if (item.kind === "assistant") return `**🤖 Pi**\n${item.text}`;
   // tool
   let s = item.text;
   if (view === "full" && item.resultText) {

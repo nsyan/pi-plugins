@@ -88,8 +88,13 @@ export class SessionHost {
     return this.#pool.keys();
   }
 
+  /** 读某个会话文件当前的所有权登记（给「被占用」提示用，不含写入能力） */
+  ownershipOf(sessionPath: string) {
+    return this.#opts.ownership.get(sessionPath);
+  }
+
   /** 打开/接管会话并绑定到 key（已绑定则 touch 返回既有项） */
-  async bind(key: string, input: { cwd: string; sessionPath?: string }): Promise<HostedSession> {
+  async bind(key: string, input: { cwd: string; sessionPath?: string; force?: boolean }): Promise<HostedSession> {
     const existing = this.#pool.get(key);
     if (existing) return existing;
     const { session, services, sessionManager } = await createDaemonSession({
@@ -106,7 +111,7 @@ export class SessionHost {
     // 因此 sessionPath 可能尚不存在；resync 时要按「文件是否存在」决定 open 还是 create。
     const sessionPath = sessionManager.getSessionFile() ?? input.sessionPath ?? "";
     if (input.sessionPath) {
-      const verdict = this.#opts.ownership.canTakeOver(sessionPath);
+      const verdict = this.#opts.ownership.canTakeOver(sessionPath, { force: input.force });
       if (!verdict.ok) {
         session.dispose();
         throw new Error(verdict.reason ?? "会话被占用");
@@ -143,7 +148,7 @@ export class SessionHost {
    * runtime 在「发流式卡 → 注册状态 → prompt()」的顺序里需要先跑这个——
    * 因为 session.prompt() 会 await 整轮（_startRun → await agent.prompt），事件都在 await 期间派发。
    */
-  precheck(key: string): { status: "ok" } | PromptOutcome {
+  precheck(key: string, opts: { force?: boolean } = {}): { status: "ok" } | PromptOutcome {
     const hosted = this.#pool.get(key);
     if (!hosted) return { status: "busy", reason: "会话未绑定（先 /new 或 /sessions）" };
     const fpCheck = this.#opts.fingerprints.check(hosted.sessionPath);
@@ -162,7 +167,7 @@ export class SessionHost {
       return { status: "resynced", reason: "检测到其他运行时写入，已按文件同步最新内容，请重新发送" };
     }
     if (fpCheck === "unknown") this.#opts.fingerprints.capture(hosted.sessionPath);
-    const verdict = this.#opts.ownership.canTakeOver(hosted.sessionPath);
+    const verdict = this.#opts.ownership.canTakeOver(hosted.sessionPath, { force: opts.force });
     if (!verdict.ok) return { status: "busy", reason: verdict.reason ?? "会话被占用" };
     return { status: "ok" };
   }
@@ -170,8 +175,8 @@ export class SessionHost {
   /**
    * 发消息：precheck → isStreaming ? followUp（立即返回）: 启动整轮（await 到结束）。
    */
-  async prompt(key: string, text: string, images?: unknown[]): Promise<PromptOutcome> {
-    const pre = this.precheck(key);
+  async prompt(key: string, text: string, images?: unknown[], opts: { force?: boolean } = {}): Promise<PromptOutcome> {
+    const pre = this.precheck(key, opts);
     if (pre.status === "resynced") {
       await this.resync(key); // 就地重建；不自动重发（P0-C 定案）——用户需重新发送
       return pre;

@@ -15,7 +15,15 @@
  *   需要图标用 icon:{tag:"standard_icon",token}，token 必须出自官方图标库（见 ICON，逐个核过）。
  * - 单卡预算 ≤30KB / ≤200 组件（core/constants.ts）。
  */
-import { DIALOG_SELECT_MAX, DIALOG_SELECT_PAGE_SIZE } from "../core/constants.js";
+import {
+  CARD_MAX_COMPONENTS,
+  DIALOG_SELECT_MAX,
+  DIALOG_SELECT_PAGE_SIZE,
+  LIST_CARD_CHROME_COMPONENTS,
+  PROJECT_ROW_COMPONENTS,
+  SESSION_ROW_COMPONENTS,
+  listPageSize,
+} from "../core/constants.js";
 
 export type CardTone = "blue" | "wathet" | "turq" | "orange" | "red" | "green" | "grey";
 export type WidthMode = "default" | "compact" | "fill";
@@ -255,30 +263,28 @@ export function buildCard(input: CardInput): object {
   });
 }
 
-// ---------------- ① 菜单卡 ----------------
+// ---------------- ① 首页卡（/home） ----------------
 
-export interface MenuState {
+export interface HomeState {
   /** 项目名（cwd 的 basename） */
   project?: string;
   sessionName?: string;
   model?: string;
-  thinkingLevel?: string;
   bound: boolean;
   streaming?: boolean;
 }
 
-/** 9 个动作一个不少：4 个主按钮（2 行）+ overflow 5 项 */
-export const MENU_OVERFLOW: OverflowItem[] = [
+/** 首页的次要动作（overflow）。命名 / 插话 / 停止 / 解绑 —— 都是「对当前会话做的事」。 */
+export const HOME_OVERFLOW: OverflowItem[] = [
   { text: "命名会话", value: "cmd:name" },
   { text: "插话", value: "cmd:steer" },
-  { text: "导出 HTML", value: "cmd:export" },
   { text: "停止生成", value: "cmd:stop" },
   { text: "解除绑定", value: "cmd:unbind" },
 ];
 
 /**
  * /help 卡：纯文字命令清单（不是按钮面板）。
- * 「菜单」/「menu」→ buildMenuCard（按钮面板）；「帮助」/「/help」→ 这张清单。
+ * `/home` → buildHomeCard（状态 + 快捷入口 + 最近项目）；`/help` → 这张清单。
  * 术语与 README「在飞书里怎么用」表逐条对齐。
  */
 export function buildHelpCard(): object {
@@ -297,19 +303,18 @@ export function buildHelpCard(): object {
     {
       label: "生成",
       lines: [
-        "`/model` 切模型 / 思考强度",
+        "`/model` 切模型（推理档位请在终端用 /thinking）",
         "`/stop` 停止当前生成",
         "`/steer 文本` 插话（本轮中途插入，不排队）",
-        "`/replay [chat|full|thinking]` 只读回放当前会话",
-        "`/export` 导出 HTML",
+        "`/replay [chat|full]` 只读回放当前会话",
       ],
     },
     {
       label: "其它",
       lines: [
         "`/unbind` 解除绑定（不动会话文件）",
-        "`菜单` 或 `menu` 唤出按钮面板",
-        "`帮助` 或 `/help` 这张命令清单",
+        "`/home` 首页：当前会话状态 + 快捷入口 + 最近项目",
+        "`/help` 这张命令清单",
       ],
     },
   ];
@@ -317,38 +322,36 @@ export function buildHelpCard(): object {
   for (const s of sections) {
     elements.push(markdown(`**${s.label}**\n${s.lines.join("\n")}`));
   }
-  elements.push(noteText("直接发文字就是对话；斜杠开头的才当命令。旧名 /resume /browse /forget 仍可用。"));
+  elements.push(noteText("直接发文字就是对话；斜杠开头的才当命令。一个命令只有一种写法，没有别名。"));
   return cardShell({ title: "Pi 命令清单", subtitle: "斜杠命令与快捷词", elements });
 }
 
-export function buildMenuCard(state?: MenuState, projects?: { rows: ProjectRow[]; total: number }): object {
+export function buildHomeCard(state?: HomeState, projects?: { rows: ProjectRow[]; total: number }): object {
   const bound = state?.bound ?? false;
   const project = state?.project ?? "pi";
   const status = state?.streaming ? "处理中" : bound ? "已绑定" : "未绑定";
   const current = bound
-    ? `**当前会话**：${esc(state?.sessionName ?? "（未命名）")}${state?.model ? ` · **模型**：\`${esc(state.model)}\`${state.thinkingLevel ? ` / \`${esc(state.thinkingLevel)}\`` : ""}` : ""}`
+    ? `**当前会话**：${esc(state?.sessionName ?? "（未命名）")}${state?.model ? ` · **模型**：\`${esc(state.model)}\`` : ""}`
     : "**当前会话**：未绑定 · `/new` 新建，`/sessions` 选会话";
   const buttons: Button[] = [
     { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary", icon: ICON.new },
     { text: "会话列表", action: "cmd", args: { name: "sessions" }, icon: ICON.list },
-    { text: "回放当前会话", action: "cmd", args: { name: "replay" }, icon: ICON.replay },
-    { text: "模型 / 思考", action: "cmd", args: { name: "model" }, icon: ICON.model },
   ];
   return cardShell({
-    title: "Pi 菜单",
+    title: "Pi 首页",
     subtitle: `${project} · ${status}`,
     tags: bound ? [{ text: state?.streaming ? "处理中" : "在线", color: state?.streaming ? "yellow" : "green" }] : [{ text: "未绑定", color: "neutral" }],
     elements: [
       markdown(current),
       ...buttonGrid(buttons, 2),
-      overflowButton(MENU_OVERFLOW),
+      overflowButton(HOME_OVERFLOW),
       ...(projects?.rows.length
         ? [
-            markdown(`**项目**（共 ${projects.total} 个）· 点一行进入该项目的会话列表`),
+            markdown(`**最近项目**（共 ${projects.total} 个）· 点一行进入该项目的会话列表`),
             ...projects.rows.map((r) => projectRow(r)),
           ]
         : []),
-      noteText("命名 / 插话点击后直接回复内容即可。命令清单发「帮助」或 /help。"),
+      noteText("命名 / 插话点击后直接回复内容即可。完整命令清单发 /help。"),
     ],
   });
 }
@@ -443,6 +446,8 @@ export interface ResumeRow {
   title: string;
   meta: string;
   bound: boolean;
+  /** 时间分桶标签（今天/昨天/本周/…）；同一标签只在首次出现时插一条分段头 */
+  group?: string;
 }
 
 export interface ResumeCardInput {
@@ -458,7 +463,12 @@ export interface ResumeCardInput {
   bindingName?: string;
 }
 
-/** 会话行 = interactive_container 描边 + 内嵌 column_set（左 weighted 信息 / 右 auto 按钮） */
+/**
+ * 会话行：**单行紧凑布局**（标题 + 时间挤在同一行，右侧一个动作按钮）。
+ * 以前是「标题一行 + 元信息一行」，每行 10 个组件、17 行/页；改成单行后
+ * 标题与 meta 合并进一个 markdown 块，组件数降到 8，24 行/页，手机上好扫。
+ * 条数/分支/压缩数不再进列表（进回放看），列表只回答「哪个会话、什么时候」。
+ */
 function resumeRow(row: ResumeRow): object {
   return {
     tag: "interactive_container",
@@ -466,16 +476,18 @@ function resumeRow(row: ResumeRow): object {
     border_color: row.bound ? "grey" : "blue-100",
     background_style: row.bound ? "white" : "blue-50",
     corner_radius: "8px",
-    padding: "8px 12px 8px 12px",
-    margin: "0px 0px 8px 0px",
+    padding: "6px 12px 6px 12px",
+    margin: "0px 0px 6px 0px",
     // 整行 = 只读回放；行内「继续」按钮优先响应，不会被容器抢走
     behaviors: [{ type: "callback", value: { a: "replay", sid: row.id, path: row.path, n: cbNonce() } }],
     elements: [
       {
         tag: "column_set",
         flex_mode: "none",
+        vertical_align: "center",
         columns: [
-          column([markdown(`**${esc(row.title)}**`), noteText(row.meta)], { width: "weighted", weight: 1 }),
+          // 标题 + 时间同一个 markdown：省一个组件，且窄屏会自动折行而不是被截断
+          column([markdown(`**${esc(row.title)}**${row.meta ? `  <font color='grey'>${esc(row.meta)}</font>` : ""}`)], { width: "weighted", weight: 1 }),
           column(
             row.bound
               ? [noteText("绑定中")]
@@ -489,7 +501,17 @@ function resumeRow(row: ResumeRow): object {
 }
 
 export function buildResumeCard(input: ResumeCardInput): object {
-  const elements: object[] = [...input.rows.map(resumeRow)];
+  // 时间分段：长列表（205 个会话）靠「今天/昨天/本周」分段才扫得动，
+  // 比一长串按 mtime 排的平铺列表好定位。分段头只在标签变化时插一次。
+  const elements: object[] = [];
+  let lastGroup: string | undefined;
+  for (const r of input.rows) {
+    if (r.group && r.group !== lastGroup) {
+      elements.push(noteText(`── ${r.group} ──`));
+      lastGroup = r.group;
+    }
+    elements.push(resumeRow(r));
+  }
 
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
@@ -508,19 +530,14 @@ export function buildResumeCard(input: ResumeCardInput): object {
   });
 }
 
-// ---------------- ③ 模型 / 思考卡 ----------------
+// ---------------- ③ 模型卡 ----------------
 
 export interface ModelCardInput {
   /** provider/id 列表 */
   models: string[];
   currentModel?: string;
-  levels: string[];
-  currentLevel?: string;
   bound: boolean;
 }
-
-/** 与 pi 1.8.0 的 ThinkingLevel 对齐：off|minimal|low|medium|high|xhigh|max（少一档会让 max 会话显示「请选择」） */
-export const MODEL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
  * 下拉单选。`initialValue` 必须是某个 option 的 **value**（官方字段说明：初始选中的
@@ -537,18 +554,20 @@ function selectOf(items: Array<{ label: string; value: string }>, initialValue: 
   };
 }
 
-/** 两个下拉各自即时生效（不做「暂存 + 应用」：SDK 回调 12h 去重会让 pending 与 UI 不一致） */
+/**
+ * 模型卡：只切模型。
+ * 推理档位（thinking level）已从飞书侧移除——它不是飞书场景里会调的东西，
+ * 一个下拉换一个下拉不值；要改档位请在终端 /thinking。
+ */
 export function buildModelCard(input: ModelCardInput): object {
   const modelItems = input.models.map((m) => ({ label: m, value: `m:${m}` }));
-  const levelItems = input.levels.map((l) => ({ label: l, value: `l:${l}` }));
   const currentModelValue = input.currentModel ? `m:${input.currentModel}` : undefined;
-  const currentLevelValue = input.currentLevel ? `l:${input.currentLevel}` : undefined;
-  const elements: object[] = [noteText("模型"), selectOf(modelItems, currentModelValue, "model_pick"), noteText("思考强度"), selectOf(levelItems, currentLevelValue, "thinking_pick")];
+  const elements: object[] = [noteText("模型"), selectOf(modelItems, currentModelValue, "model_pick")];
   if (!input.bound) elements.push(noteText("当前没有绑定会话：先 /new 新建，或 /sessions 从会话列表选一个。"));
-  elements.push(noteText("选择即生效：写入会话原生条目，回放显示横幅。"));
+  elements.push(noteText("选择即生效：写入会话原生条目，回放显示横幅。推理档位请在终端用 /thinking 调。"));
   return cardShell({
-    title: "模型 / 思考",
-    subtitle: `当前：${input.currentModel ?? "-"} / ${input.currentLevel ?? "-"}`,
+    title: "模型",
+    subtitle: `当前：${input.currentModel ?? "-"}`,
     tags: [{ text: "下一轮生效", color: "blue" }],
     elements,
   });
@@ -602,11 +621,11 @@ export function buildCompletedCard(input: {
   elements.push(
     ...buttonGrid(
       [
-        { text: "继续", action: "text", args: { text: "继续" }, type: "primary" },
+        // 只留「回放」。「继续」只是把字面量「继续」当一条用户消息发出去（等于替用户说话，
+        // 语义上就不对）；「从这里重试」= 分叉，它在回放页里已有入口，不必在每张回答卡上重复。
         { text: "回放", action: "replay", args: { view: "full", last: 1, sid: input.sessionId } },
-        { text: "从这里重试", action: "fork_last", args: { sid: input.sessionId } },
       ],
-      3,
+      1,
     ),
   );
   if (input.overflow?.length) elements.push(overflowButton(input.overflow));
@@ -621,7 +640,6 @@ export function buildCompletedCard(input: {
 
 /** 已完成卡的 overflow（次要操作） */
 export const COMPLETED_OVERFLOW: OverflowItem[] = [
-  { text: "导出 HTML", value: "cmd:export" },
   { text: "命名会话", value: "cmd:name" },
   { text: "解除绑定", value: "cmd:unbind" },
 ];
@@ -709,19 +727,55 @@ function truncateLabel(s: string, max: number): string {
 // ---------------- 占用卡 ----------------
 
 /** 会话被占用：只读出口 + （有暂存文本时）「重发这条」 */
-export function buildBusyCard(input: { reason: string; owner?: string; preview?: string; resendAction?: string }): object {
+export function buildBusyCard(input: { reason: string; owner?: string; preview?: string; resendAction?: string; hint?: string; canTakeover?: boolean }): object {
   const elements: object[] = [];
-  if (input.preview) elements.push(markdown(`「${esc(input.preview)}」 <font color='grey'>— 这条消息没有发送</font>`));
+  if (input.preview) elements.push(markdown(`「${esc(input.preview)}」 <font color='grey'>— 这条消息还没有发出</font>`));
   else elements.push(markdown(esc(input.reason)));
-  const buttons: Button[] = [{ text: "只读查看该会话", action: "replay", icon: ICON.view }];
-  if (input.resendAction) buttons.push({ text: "重发这条", action: input.resendAction, type: "primary", icon: ICON.retry });
+  const buttons: Button[] = [{ text: "只读查看", action: "replay", icon: ICON.view }];
+  // 「接管」= 明确要求把会话从别的运行时抢过来（电脑上跑着、人走了、手机接着聊）
+  if (input.resendAction) buttons.push({ text: "接管并发送", action: input.resendAction, type: "primary", icon: ICON.retry });
   elements.push(...buttonGrid(buttons, 2));
-  elements.push(noteText("终端 /exit 后释放占用；下一条消息会自动接管（不排队）。暂存文本 30 分钟内有效。"));
+  // hint 由调用方按真实占用者（pi-web / 终端 / 另一个 daemon）给，不能一律写「终端 /exit」
+  elements.push(noteText(input.hint || "等占用释放后再发；暂存文本 30 分钟内有效。"));
+  if (input.canTakeover) elements.push(noteText("接管后那边（pi-web / 终端）的上下文会失步，但会话文件是同一份，不影响继续聊。"));
   return cardShell({
-    title: "会话被占用，未发送",
+    title: "会话在别处使用中",
     subtitle: input.owner,
     tone: "red",
     tags: [{ text: "占用中", color: "red" }],
     elements,
   });
+}
+
+/** 数一张卡片里所有带 tag 的节点（与飞书 200 组件上限同口径，测试与自检共用）。 */
+export function countCardComponents(card: unknown): number {
+  let n = 0;
+  const walk = (x: any) => {
+    if (Array.isArray(x)) return x.forEach(walk);
+    if (!x || typeof x !== "object") return;
+    if (typeof x.tag === "string") n++;
+    Object.values(x).forEach(walk);
+  };
+  walk(card);
+  return n;
+}
+
+/**
+ * 发出前的最后一道闸：飞书对「组件数 > 200」是**硬拒**（230099 / 11310 element exceeds the limit），
+ * 而且是在 patch/send 之后才失败 —— 用户侧表现就是「点了没反应」，日志里才有 400。
+ * 所以列表卡这类行数可变的卡片，构建完必须自检；超了宁可截断也不能让整张卡发不出去。
+ */
+export function trimToComponentBudget<T extends { tag?: string; elements?: object[] }>(card: T, budget = CARD_MAX_COMPONENTS): T {
+  // 行级元素是 interactive_container：从尾部整行删，直到回到预算内（绝不删半行）
+  while (countCardComponents(card) > budget) {
+    const els = card.elements ?? (card as any).body?.elements;
+    if (!Array.isArray(els) || els.length === 0) break;
+    let idx = -1;
+    for (let i = els.length - 1; i >= 0; i--) {
+      if ((els[i] as any).tag === "interactive_container") { idx = i; break; }
+    }
+    if (idx < 0) break;
+    els.splice(idx, 1);
+  }
+  return card;
 }

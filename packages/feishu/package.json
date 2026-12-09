@@ -1,6 +1,6 @@
 {
   "name": "@nsyan/feishu",
-  "version": "0.1.109",
+  "version": "0.1.112",
   "description": "AI 飞书扩展 for pi coding agent：单聊驱动 Pi、只读回放、分叉、CardKit 流式输出 | Feishu bridge for the pi agent: chat, replay, fork and streaming cards",
   "keywords": [
     "pi-extension",

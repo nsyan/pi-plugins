@@ -1,10 +1,14 @@
 /**
  * 入站命令路由（纯函数，可测）：文本 → 命令对象。卡片回调在 runtime 直接分发。
- * 命令清单：/new /sessions /switch /name /model /replay /stop /unbind /steer /export /help
+ * 命令清单：/new /sessions /switch /name /model /replay /stop /unbind /steer /help /home
  *
- * 命名原则：**动词/名词必须与用户看到的东西一致**（历史事故：`/resume` 第一步出的是项目列表）。
- *   sessions = 会话列表（选项目 → 选会话）  replay = 只读回放  unbind = 解除绑定
- * 旧名 `/resume` `/browse` `/forget` 保留为别名，老用户和已发出去的卡片不会失效。
+ * 命名原则：**一个命令 = 一个英文单词 = 一个明确动作**，单词含义必须等于执行后的效果
+ * （历史事故：`/resume` 第一步出的是项目列表，词不达意）。
+ *
+ * ⚠ 不设任何别名（中文、旧英文都不设）：一个命令只有一种写法。
+ * 历史教训：中文别名依赖分词（`/菜单` 少打一个字就落到 unknown）；旧英文名别名让
+ * 「命令名 = 动作」这条原则失效（`/resume` 到底出的是会话列表还是恢复？）。
+ * 改名时**不留兜底**，旧写法直接报未知命令，用户看 /help 就知道新写法。
  */
 export type Command =
   | { name: "new"; path?: string }
@@ -12,63 +16,25 @@ export type Command =
   | { name: "switch"; target: string }
   | { name: "name"; value?: string }
   | { name: "model" }
-  | { name: "replay"; view?: "chat" | "full" | "thinking" }
+  | { name: "replay"; view?: "chat" | "full" }
   | { name: "stop" }
   | { name: "unbind" }
   | { name: "steer"; text: string }
-  | { name: "export" }
   | { name: "help" }
+  | { name: "home" }
   | { name: "unknown"; raw: string };
 
 export type Parsed = { kind: "command"; command: Command } | { kind: "text"; text: string };
 
-const CMDS = new Set(["new", "sessions", "switch", "name", "model", "replay", "stop", "unbind", "steer", "export", "help"]);
-
-/**
- * 别名 → 规范命令名。三类：中文别名（与卡片中文按钮一一对应）、旧英文名（改名后不失效）。
- * 中文别名只做「用户会怎么叫这件事」，不再背 `/resume` 那种词不达意的历史包袱。
- */
-const ALIASES: Record<string, string> = {
-  // 旧英文名（0.1.x 的历史命令）
-  resume: "sessions",
-  browse: "replay",
-  forget: "unbind",
-  // 会话列表
-  项目: "sessions",
-  项目列表: "sessions",
-  会话: "sessions",
-  会话列表: "sessions",
-  列表: "sessions",
-  恢复: "sessions",
-  // 新建
-  新建: "new",
-  新会话: "new",
-  // 回放
-  回放: "replay",
-  查看: "replay",
-  // 其它
-  模型: "model",
-  思考: "model",
-  停止: "stop",
-  帮助: "help",
-  命令: "help",
-  命名: "name",
-  改名: "name",
-  切换: "switch",
-  插话: "steer",
-  导出: "export",
-  解除绑定: "unbind",
-  解绑: "unbind",
-  忘掉: "unbind",
-};
+const CMDS = new Set(["new", "sessions", "switch", "name", "model", "replay", "stop", "unbind", "steer", "help", "home"]);
 
 export function parseInbound(text: string): Parsed {
   const t = text.trim();
   if (!t.startsWith("/")) return { kind: "text", text: t };
   const sp = t.indexOf(" ");
   const rawHead = (sp === -1 ? t : t.slice(0, sp)).slice(1);
-  // 先按原文查中文别名，再按小写查（`/RESUME`、`/Resume` 都要能落到别名上）
-  const head = ALIASES[rawHead] ?? ALIASES[rawHead.toLowerCase()] ?? rawHead.toLowerCase();
+  // 只做大小写归一（`/SESSIONS` 能用），不做任何别名映射
+  const head = rawHead.toLowerCase();
   const rest = sp === -1 ? "" : t.slice(sp + 1).trim();
   if (!CMDS.has(head)) return { kind: "command", command: { name: "unknown", raw: t } };
   switch (head) {
@@ -88,7 +54,7 @@ export function parseInbound(text: string): Parsed {
       return { kind: "command", command: { name: "name", ...(rest ? { value: rest } : {}) } };
     case "replay": {
       const v = rest.toLowerCase();
-      const view = v === "full" || v === "thinking" || v === "chat" ? (v as "chat" | "full" | "thinking") : undefined;
+      const view = v === "full" || v === "chat" ? (v as "chat" | "full") : undefined;
       return { kind: "command", command: { name: "replay", ...(view ? { view } : {}) } };
     }
     case "steer":

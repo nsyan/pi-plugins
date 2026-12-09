@@ -30,6 +30,36 @@ export const DEDUPE_TTL_MS = 6 * 60 * 60 * 1000;
 export const DIALOG_SELECT_PAGE_SIZE = 20;
 export const DIALOG_SELECT_MAX = 200;
 
+/**
+ * 飞书卡片的**组件数**上限（官方：单卡 ≤ 200 个组件，超出报 230099 / ErrCode 11310
+ * "element exceeds the limit"）。这是硬约束，不是建议值。
+ *
+ * 历史事故：会话列表与项目列表写死 20 行/页。实测一行会话 = 10 个组件（容器 + column_set +
+ * 2 column + 3 文本 + 按钮），20 行 = 213 个组件 → **点「进入」后新卡片直接被飞书拒掉**，
+ * 用户看到的就是「点了没反应」。之前索引为 0 个会话时永远凑不满一页，所以没暴露。
+ */
+export const CARD_MAX_COMPONENTS = 200;
+
+/**
+ * 列表卡渲染时给「页头 / 翻页按钮 / 提示行 / 时间分段头」留的组件预算。
+ * 实测固定开销约 15，时间分段头最多 5 个（今天/昨天/本周/本月/更早），留到 40 安全。
+ */
+export const LIST_CARD_CHROME_COMPONENTS = 40;
+
+/**
+ * 单条会话行实测消耗的组件数（容器 1 + column_set 1 + column 2 + markdown 1 + 按钮 1
+ * + 按钮内的 text/behaviors 节点 2）。单行紧凑布局后从 10 降到 8。
+ */
+export const SESSION_ROW_COMPONENTS = 8;
+
+/** 项目行是「标题一行 + 摘要一行」的双行结构，比单行会话行多一个文本组件。 */
+export const PROJECT_ROW_COMPONENTS = 10;
+
+/** 按组件预算算列表卡每页能放多少行（至少 1 行）。 */
+export function listPageSize(rowComponents: number): number {
+  return Math.max(1, Math.floor((CARD_MAX_COMPONENTS - LIST_CARD_CHROME_COMPONENTS) / rowComponents));
+}
+
 /** 指纹 resync 前等待文件安静的时长：外部写入方通常秒级连续 append，
  *  静默 ≥ 此值才重新 open，避免 resync 到半截状态。 */
 export const FINGERPRINT_QUIET_MS = 3000;

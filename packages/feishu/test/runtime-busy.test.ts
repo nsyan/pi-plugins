@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -58,17 +58,16 @@ function setup() {
   return { rt, handlers, sent, cleanup, configDir, ownerChatId: "oc_chat", cardOf, buttonsOf, waitFor };
 }
 
-test("会话被占用：发占用卡并暂存文本，点「重发这条」会重新走一遍（仍占用则再回占用卡）", async () => {
+test("会话被占用：给「接管并发送」；点了就真的接管并发出去（手机接管的主动作）", async () => {
   const { rt, handlers, sent, cleanup, configDir, ownerChatId, cardOf, buttonsOf, waitFor } = setup();
   try {
     await rt.start();
-    // 第一条消息：正常绑定 + 发处理中卡
     void handlers.message({ chatId: ownerChatId, chatType: "p2p", senderId: "ou_owner", content: "第一条", messageId: "om_in_1" } as never);
     await waitFor(() => rt.host.get(ownerChatId) !== undefined);
     const hosted = rt.host.get(ownerChatId);
     assert.ok(hosted, "应已绑定会话");
 
-    // 模拟终端 pi 接管了这个会话（活着且不是本 daemon）
+    // 模拟终端 pi 占着这个会话（活着且不是本 daemon）
     writeFileSync(
       join(configDir, "ownership.json"),
       `${JSON.stringify({ version: 1, sessions: { [hosted.sessionPath]: { owner: "tui", app: "pi", pid: process.ppid, since: new Date().toISOString() } } }, null, 2)}\n`,
@@ -76,38 +75,35 @@ test("会话被占用：发占用卡并暂存文本，点「重发这条」会�
 
     sent.length = 0;
     void handlers.message({ chatId: ownerChatId, chatType: "p2p", senderId: "ou_owner", content: "继续跑一遍回归", messageId: "om_in_2" } as never);
-    await waitFor(() => sent.some((s) => cardOf(s)?.header?.title?.content === "会话被占用，未发送"));
-    const busy = sent.find((s) => cardOf(s)?.header?.title?.content === "会话被占用，未发送");
+    await waitFor(() => sent.some((s) => cardOf(s)?.header?.title?.content === "会话在别处使用中"));
+    const busy = sent.find((s) => cardOf(s)?.header?.title?.content === "会话在别处使用中");
     assert.ok(busy, "应发占用卡");
-    assert.deepEqual(buttonsOf(cardOf(busy)), ["只读查看该会话", "重发这条"], "有暂存文本时给两个出口");
+    assert.deepEqual(buttonsOf(cardOf(busy)), ["只读查看", "接管并发送"], "有暂存文本时给「接管」出口");
 
-    // 点「重发这条」：重新 precheck → 仍被占用 → 再回占用卡（预览还是同一条文本）
+    // 点「接管并发送」：强制接管 → 立刻把暂存文本发出去（不再回占用卡）
     sent.length = 0;
     await handlers.cardAction({
       chatId: ownerChatId,
       messageId: busy.messageId,
       operator: { openId: "ou_owner" },
-      action: { tag: "button", value: { a: "resend" } },
+      action: { tag: "button", value: { a: "takeover" } },
     } as never);
-    await waitFor(() => sent.length > 0);
-    const again = sent.find((s) => cardOf(s)?.header?.title?.content === "会话被占用，未发送");
-    assert.ok(again, "重发应再走一遍占用判定");
-    assert.match(JSON.stringify(cardOf(again)), /继续跑一遍回归/, "预览应还是刚才那条文本");
-
-    // 再点一次仍然可用：每次占用都会重新暂存，用户可以在终端释放前反复重试
-    sent.length = 0;
-    await handlers.cardAction({
-      chatId: ownerChatId,
-      messageId: busy.messageId,
-      operator: { openId: "ou_owner" },
-      action: { tag: "button", value: { a: "resend" } },
-    } as never);
-    await waitFor(() => sent.length > 0);
-    assert.match(JSON.stringify(sent[0].input), /继续跑一遍回归/, "反复重试不该把文本弄丢");
+    // 接管后会把暂存文本重新投递（测试环境没有 API key，prompt 会悬置，
+    // 所以断言点是「接管成功 + 占用登记改到本 daemon」，而不是「模型回了」）
+    await waitFor(() => {
+      try {
+        return JSON.parse(readFileSync(join(configDir, "ownership.json"), "utf8")).sessions[hosted.sessionPath]?.app === "pi-feishu";
+      } catch { return false; }
+    });
+    const own = JSON.parse(readFileSync(join(configDir, "ownership.json"), "utf8"));
+    assert.equal(own.sessions[hosted.sessionPath]?.app, "pi-feishu", "接管后占用应记到本 daemon 名下");
+    const after = JSON.stringify(sent.map((s) => s.input));
+    assert.doesNotMatch(after, /会话在别处使用中|接管失败/, `接管不该失败或再回占用卡，实际：${after.slice(0, 300)}`);
   } finally {
     await cleanup();
   }
 });
+
 
 test("清空排队：没有排队时明确回「没有排队消息」", async () => {
   const { rt, handlers, sent, cleanup, ownerChatId, waitFor } = setup();

@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { DialogManager } from "../src/core/dialogs";
 import { createDaemonSession } from "../src/pi/sdk";
 import { createExtensionUIHost } from "../src/pi/ui-context";
-import { exportSessionToHtml, resolvePiCli } from "../src/pi/export";
+import { resolvePiCli } from "../src/pi/host-sdk";
 
 test("SDK 探针：mode=rpc/hasUI=true 传到扩展；factory 装配；select 走对话框；dispose 可用", async () => {
   const root = mkdtempSync(join(tmpdir(), "feishu-probe-"));
@@ -74,26 +74,9 @@ test("SDK 探针：mode=rpc/hasUI=true 传到扩展；factory 装配；select �
   rmSync(root, { recursive: true, force: true });
 });
 
-test("pi --export：resolvePiCli 定位包内 cli + 最小会话可导出 HTML", async () => {
+test("宿主 CLI 可定位（HTML 导出功能已从插件移除，这里只验宿主解析这条事实）", () => {
   const cli = resolvePiCli();
   assert.match(cli, /[\\/]dist[\\/]bundle[\\/]cli\.js$/);
-
-  const root = mkdtempSync(join(tmpdir(), "feishu-export-"));
-  try {
-    const jsonl = join(root, "mini.jsonl");
-    const lines = [
-      { type: "session", version: 3, id: "mini-1", timestamp: "2026-12-07T00:00:00.000Z", cwd: "/tmp" },
-      { type: "message", id: "u1", parentId: null, timestamp: "2026-12-07T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "你好" }] } },
-      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-12-07T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "你好！有什么可以帮你？" }] } },
-    ];
-    writeFileSync(jsonl, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
-    const html = await exportSessionToHtml(jsonl, undefined, { timeoutMs: 30_000 });
-    const body = readFileSync(html, "utf8");
-    assert.ok(body.length > 100, "导出非空");
-    assert.match(body.toLowerCase(), /<html|<!doctype/);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 // 防止 homedir 未使用告警（默认 agentDir 在运行时才用）

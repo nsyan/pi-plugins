@@ -6,7 +6,7 @@ import {
   buildCard,
   buildCompletedCard,
   buildDialogCard,
-  buildMenuCard,
+  buildHomeCard,
   buildModelCard,
   buildProcessingCard,
   buildQueuedCard,
@@ -14,9 +14,16 @@ import {
   buildHelpCard,
   buildProjectListCard,
   COMPLETED_OVERFLOW,
-  MENU_OVERFLOW,
-  MODEL_LEVELS,
+  HOME_OVERFLOW,
+  countCardComponents,
+  trimToComponentBudget,
 } from "../src/cards/build";
+import {
+  CARD_MAX_COMPONENTS,
+  PROJECT_ROW_COMPONENTS,
+  SESSION_ROW_COMPONENTS,
+  listPageSize,
+} from "../src/core/constants";
 import { parseInbound } from "../src/feishu/inbound";
 
 /**
@@ -176,34 +183,36 @@ test("普通卡：2.0 外壳 + 按钮 behaviors + markdown 转义 + 双列网格
   assert.equal(note.text.text_color, "grey");
 });
 
-test("菜单卡：4 主按钮（2×2）+ overflow 5 项，9 个动作一个不少", () => {
-  const card: any = buildMenuCard({ project: "pi-plugins", sessionName: "guard 风险评估", model: "trae-cn/deepseek-v4.1", thinkingLevel: "high", bound: true });
-  assertClean(card, "菜单卡");
+test("首页卡：2 主按钮（1 行）+ overflow 4 项", () => {
+  const card: any = buildHomeCard({ project: "pi-plugins", sessionName: "guard 风险评估", model: "trae-cn/deepseek-v4.1", bound: true });
+  assertClean(card, "首页卡");
 
   const grids = nodes(card, "column_set").filter((c) => c.columns?.some((col: any) => nodes(col, "button").length > 0));
-  assert.equal(grids.length, 2, "4 个主按钮排 2 行");
+  assert.equal(grids.length, 1, "2 个主按钮排 1 行");
   for (const g of grids) {
     assert.equal(g.flex_mode, "none", "不用 stretch（窄屏会把 2×2 变成 4 行）");
     assert.equal(g.columns.length, 2);
     for (const c of g.columns) assert.equal(c.weight, 1);
   }
   const mainButtons = nodes(card, "button");
-  assert.deepEqual(mainButtons.map((b: any) => b.text.content), ["新建会话", "会话列表", "回放当前会话", "模型 / 思考"]);
+  // 「回放当前会话」「模型 / 思考」已从菜单移除（回放走会话列表行点击，模型走 /model）
+  assert.deepEqual(mainButtons.map((b: any) => b.text.content), ["新建会话", "会话列表"]);
   assert.ok(mainButtons.every((b: any) => b.icon?.tag === "standard_icon"), "主按钮带官方图标");
 
   const ovf = nodes(card, "overflow")[0];
-  assert.deepEqual(ovf.options.map((o: any) => o.value), MENU_OVERFLOW.map((o) => o.value));
-  assert.equal(ovf.options.length, 5);
-  assert.deepEqual(ovf.options.map((o: any) => o.text.content), ["命名会话", "插话", "导出 HTML", "停止生成", "解除绑定"]);
+  assert.deepEqual(ovf.options.map((o: any) => o.value), HOME_OVERFLOW.map((o) => o.value));
+  assert.equal(ovf.options.length, 4, "「导出 HTML」已移除");
+  assert.deepEqual(ovf.options.map((o: any) => o.text.content), ["命名会话", "插话", "停止生成", "解除绑定"]);
 
   // 状态块 + 标签
   assert.equal(card.header.text_tag_list[0].text.content, "在线");
-  assert.match(card.body.elements[0].content, /当前会话.*guard 风险评估.*模型.*deepseek-v4\.1.*high/);
+  assert.match(card.body.elements[0].content, /当前会话.*guard 风险评估.*模型.*deepseek-v4\.1/);
+  assert.doesNotMatch(card.body.elements[0].content, /high/, "推理档位不再展示");
 });
 
-test("菜单卡未绑定：标签为「未绑定」+ 提示 /new /sessions", () => {
-  const card: any = buildMenuCard({ bound: false });
-  assertClean(card, "菜单卡(未绑定)");
+test("首页卡未绑定：标签为「未绑定」+ 提示 /new /sessions", () => {
+  const card: any = buildHomeCard({ bound: false });
+  assertClean(card, "首页卡(未绑定)");
   assert.equal(card.header.text_tag_list[0].text.content, "未绑定");
   assert.match(card.body.elements[0].content, /未绑定.*\/new.*\/sessions/);
   assert.equal(card.header.subtitle.content, "pi · 未绑定", "无项目时用 pi 兜底");
@@ -333,7 +342,7 @@ test("会话列表卡：单项目单页时只留「返回项目」，无翻页�
   assert.deepEqual(labels, ["继续", "返回项目"]);
 });
 
-test("/help 卡：纯文字命令清单，与「菜单」按钮面板分开", () => {
+test("/help 卡：纯文字命令清单，与 /home 首页卡分开", () => {
   const card: any = buildHelpCard();
   assertClean(card, "帮助卡");
   assert.equal(card.header.title.content, "Pi 命令清单");
@@ -343,40 +352,37 @@ test("/help 卡：纯文字命令清单，与「菜单」按钮面板分开", ()
     .map((e: any) => (e.tag === "markdown" ? e.content : e.tag === "div" && e.text?.tag === "plain_text" ? e.text.content : ""))
     .filter(Boolean)
     .join("\n");
-  for (const cmd of ["/new", "/sessions", "/switch", "/name", "/model", "/stop", "/steer", "/replay", "/export", "/unbind"]) {
+  for (const cmd of ["/new", "/sessions", "/switch", "/name", "/model", "/stop", "/steer", "/replay", "/unbind", "/home"]) {
     assert.match(text, new RegExp(cmd.replace("/", "\\/")), `命令清单缺 ${cmd}`);
   }
   // 旧名要告知仍可用，不能让人以为敲 /resume 就报未知命令
-  assert.match(text, /旧名 \/resume \/browse \/forget 仍可用/);
+  assert.match(text, /一个命令只有一种写法/);
   // 帮助卡里的每条命令必须能被 parser 真的识别（防止文档写了但代码没实现）
   const heads = [...text.matchAll(/`(\/[a-z]+)/g)].map((m) => m[1]);
   for (const h of new Set(heads)) {
     assert.notEqual((parseInbound(h) as any).command.name, "unknown", `帮助卡列了未实现的命令 ${h}`);
   }
-  // 快捷词也要能自查到
-  assert.match(text, /菜单/);
-  assert.match(text, /帮助/);
+  // 斜杠命令里要有 /home 与 /help 两个入口
+  assert.match(text, /`\/home`/);
+  assert.match(text, /`\/help`/);
 });
 
-test("模型卡：两个 select_static、各自即时生效、无「应用」按钮", () => {
+test("模型卡：只有一个模型下拉，推理档位已移除", () => {
   const card: any = buildModelCard({
     models: ["trae-cn/deepseek-v4.1-flash-max", "trae-cn/glm-5"],
     currentModel: "trae-cn/glm-5",
-    levels: [...MODEL_LEVELS],
-    currentLevel: "high",
     bound: true,
   });
   assertClean(card, "模型卡");
   const sels = nodes(card, "select_static");
-  assert.equal(sels.length, 2);
+  assert.equal(sels.length, 1, "推理档位下拉已从飞书侧移除");
   assert.deepEqual(sels[0].options.map((o: any) => o.value), ["m:trae-cn/deepseek-v4.1-flash-max", "m:trae-cn/glm-5"]);
   assert.equal(sels[0].initial_option, "m:trae-cn/glm-5", "initial_option 传 option 的 value，不是 label");
   assert.equal(sels[0].behaviors[0].value.a, "model_pick");
-  assert.deepEqual(sels[1].options.map((o: any) => o.value), MODEL_LEVELS.map((l) => `l:${l}`));
-  assert.equal(sels[1].initial_option, "l:high");
-  assert.equal(sels[1].behaviors[0].value.a, "thinking_pick");
   assert.equal(nodes(card, "button").length, 0, "不再有按钮墙/应用按钮");
-  assert.match(card.header.subtitle.content, /trae-cn\/glm-5 \/ high/);
+  assert.equal(card.header.title.content, "模型");
+  assert.equal(card.header.subtitle.content, "当前：trae-cn/glm-5");
+  assert.doesNotMatch(JSON.stringify(card), /thinking_pick|思考强度/);
 });
 
 test("确认卡：红色 header + red-50 色块 + 卡内二次确认两段", () => {
@@ -444,15 +450,15 @@ test("处理中卡：tag + 全宽红色停止按钮，不开 streaming_mode", ()
   assert.equal(stop.icon.token, "stop_outlined");
 });
 
-test("已完成卡：3 个操作（一行）+ overflow 次要操作 + 截断引导", () => {
+test("已完成卡：只留「回放」+ overflow 次要操作 + 截断引导", () => {
   const card: any = buildCompletedCard({ markdown: "guard 风险摘要", toolLines: ["read policy.ts", "bash grep"], sessionId: "s1", subtitle: "pi-plugins · 6.2s · 2 次工具", overflow: COMPLETED_OVERFLOW });
   assertClean(card, "已完成卡");
   assert.equal(card.header.text_tag_list[0].text.content, "已完成");
-  const grid = nodes(card, "column_set").find((c) => c.columns?.length === 3);
-  assert.ok(grid, "3 个操作排一行");
-  assert.deepEqual(nodes(card, "button").map((b: any) => b.text.content), ["继续", "回放", "从这里重试"]);
+  // 「继续」只是把字面量「继续」当消息发出去（替用户说话）；「从这里重试」= 分叉，回放页里有入口
+  assert.deepEqual(nodes(card, "button").map((b: any) => b.text.content), ["回放"]);
+  assert.equal(nodes(card, "button")[0].width, "fill", "单按钮整行");
   const ovf = nodes(card, "overflow")[0];
-  assert.deepEqual(ovf.options.map((o: any) => o.value), ["cmd:export", "cmd:name", "cmd:unbind"]);
+  assert.deepEqual(ovf.options.map((o: any) => o.value), ["cmd:name", "cmd:unbind"], "「导出 HTML」已移除");
   // 工具行不带 emoji
   const toolMd = card.body.elements[0];
   assert.equal(toolMd.tag, "markdown");
@@ -475,40 +481,80 @@ test("排队卡：黄色 tag + 清空排队（不谎称能撤回单条）", () =
   assert.match(nodes(card, "div").at(-1).text.content, /插话/);
 });
 
-test("占用卡：红色 + 只读出口 + 有暂存文本时给「重发这条」", () => {
-  const card: any = buildBusyCard({ reason: "owner = 终端 pi · pid 44712", preview: "继续跑一遍回归", resendAction: "resend" });
+test("占用卡：只读出口 + 有暂存文本时给「接管并发送」", () => {
+  const card: any = buildBusyCard({ reason: "owner = 终端 pi · pid 44712", preview: "继续跑一遍回归", resendAction: "takeover", canTakeover: true });
   assertClean(card, "占用卡");
   assert.equal(card.header.template, "red");
   assert.equal(card.header.text_tag_list[0].text.content, "占用中");
   assert.match(card.body.elements[0].content, /继续跑一遍回归/);
   const labels = nodes(card, "button").map((b: any) => b.text.content);
-  assert.deepEqual(labels, ["只读查看该会话", "重发这条"]);
-  assert.deepEqual(val(nodes(card, "button")[1]), { a: "resend" });
-  const note = nodes(card, "div").at(-1);
-  assert.match(note.text.content, /下一条消息会自动接管/);
-  assert.match(note.text.content, /30 分钟/, "暂存有效期要写在卡上");
+  assert.deepEqual(labels, ["只读查看", "接管并发送"]);
+  assert.deepEqual(val(nodes(card, "button")[1]), { a: "takeover" });
+  const notes = nodes(card, "div").map((n: any) => n.text.content);
+  assert.ok(notes.some((t: string) => /30 分钟/.test(t)), "暂存有效期要写在卡上");
+  assert.ok(notes.some((t: string) => /接管后那边.*失步/.test(t)), "要说明接管的风险");
 
   const noPreview: any = buildBusyCard({ reason: "会话未绑定" });
   assertClean(noPreview, "占用卡(无暂存)");
-  assert.deepEqual(nodes(noPreview, "button").map((b: any) => b.text.content), ["只读查看该会话"], "没有暂存文本就不给重发按钮");
+  assert.deepEqual(nodes(noPreview, "button").map((b: any) => b.text.content), ["只读查看"], "没有暂存文本就不给接管按钮");
 });
 
-test("菜单卡：带项目列表时，动作一个不少且项目行可直接点进", () => {
-  const card: any = buildMenuCard(
+test("首页卡：带项目列表时，项目行可直接点进", () => {
+  const card: any = buildHomeCard(
     { project: "pi-plugins", sessionName: "新会话（未命名）", bound: true },
     { rows: [
       { value: "p:/w/a", name: "a项目", meta: "3 个会话 · 最近 今天 10:20", bound: true },
       { value: "p:/w/b", name: "b项目", meta: "1 个会话", bound: false },
     ], total: 43 },
   );
-  assertClean(card, "菜单卡+项目");
-  // 原有 9 个动作仍在
+  assertClean(card, "首页卡+项目");
   const overflow = nodes(card, "overflow")[0];
-  assert.equal(overflow.options.length, 5);
-  assert.equal(nodes(card, "button").length >= 4, true);
+  assert.equal(overflow.options.length, 4, "导出 HTML 已移除");
+  assert.equal(nodes(card, "button").length >= 2, true);
   // 项目行：整行回调 sessions_project
   const rows = nodes(card, "interactive_container");
   assert.equal(rows.length, 2);
   assert.equal(val(rows[0]).a, "sessions_project");
   assert.match(JSON.stringify(card), /共 43 个/);
+});
+
+test("组件数上限：满页列表卡不得超过飞书 200 组件（回归：20 行 = 213 → 点「进入」被 11310 拒掉）", () => {
+  // 实测单行会话 = 8 个组件（双行项目行 = 10）；页大小必须按预算算，不能写死
+  assert.equal(SESSION_ROW_COMPONENTS, 8, "行组件数变了要同步 constants 里的估算");
+  assert.equal(PROJECT_ROW_COMPONENTS, 10);
+  assert.equal(listPageSize(SESSION_ROW_COMPONENTS), 20);
+  assert.equal(listPageSize(PROJECT_ROW_COMPONENTS), 16);
+
+  const row = (i: number) => ({
+    id: `s${i}`,
+    path: `/p/s${i}.jsonl`,
+    title: `会话标题 ${i}`,
+    meta: "📌 置顶 · 今天 14:06 · 1234 条 · 2 个分支 · 已压缩 3 · 绑定中 · zt_gacydmx",
+    bound: false,
+  });
+  const n = listPageSize(SESSION_ROW_COMPONENTS);
+  const full: any = buildResumeCard({ projectLabel: "zt_gacydmx", projectValue: "p:/w", total: 205, rows: Array.from({ length: n }, (_, i) => row(i)), page: 0, pages: 12, bindingName: "x" });
+  assert.ok(countCardComponents(full) <= CARD_MAX_COMPONENTS, `满页会话卡 ${countCardComponents(full)} 组件 > ${CARD_MAX_COMPONENTS}`);
+  assertClean(full, "满页会话卡");
+
+  const proj: any = buildProjectListCard({
+    rows: Array.from({ length: listPageSize(PROJECT_ROW_COMPONENTS) }, (_, i) => ({ value: `p:/w${i}`, name: `proj${i}`, meta: "205 个会话 · 最近 今天 08:58 · 绑定中", bound: false })),
+    page: 0,
+    pages: 3,
+    totalProjects: 43,
+    totalSessions: 1156,
+  });
+  assert.ok(countCardComponents(proj) <= CARD_MAX_COMPONENTS, `满页项目卡 ${countCardComponents(proj)} 组件 > ${CARD_MAX_COMPONENTS}`);
+  assertClean(proj, "满页项目卡");
+});
+
+test("溢出保护：行数传多了也会被截到预算内（绝不发一张飞书必拒的卡）", () => {
+  const row = (i: number) => ({ id: `s${i}`, path: `/p/s${i}.jsonl`, title: `会话 ${i}`, meta: "今天 · 7 条", bound: false });
+  const over: any = trimToComponentBudget(buildResumeCard({ projectLabel: "x", projectValue: "p:/w", total: 500, rows: Array.from({ length: 25 }, (_, i) => row(i)), page: 0, pages: 20 }));
+  assert.ok(countCardComponents(over) <= CARD_MAX_COMPONENTS, `截断后仍超限：${countCardComponents(over)}`);
+  assertClean(over, "截断后的会话卡");
+  // 只整行删，不删半行：剩下的都是完整 interactive_container
+  const rows = over.body.elements.filter((e: any) => e.tag === "interactive_container");
+  assert.ok(rows.length > 0 && rows.length < 25, `应保留部分行，实际 ${rows.length}`);
+  for (const r of rows) assert.ok(Array.isArray(r.elements) && r.elements.length > 0, "被截断的行结构不完整");
 });
