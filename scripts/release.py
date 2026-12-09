@@ -8,10 +8,20 @@
 
 用法：
     scripts/release.py feishu --dry-run       # 只看计划，不改文件不发布
+    scripts/release.py feishu --verify        # 验证发布链路（tsc + 单测 + pack + publish --dry-run）
+                                              #   **不改版本号、不写 CHANGELOG、不真发**
     scripts/release.py feishu                 # 真发（bump → 测试 → publish → 等生效 → pi install）
     scripts/release.py db --version 1.3.101   # 指定版本/重入
     scripts/release.py ssh --no-install       # 发完不动本机 pi 插件
     scripts/release.py feishu --otp 123456    # 用 TOTP 而不是网页授权
+
+为什么有 --verify（血泪教训）：
+    以前验证发布脚本的改动，是「真的用正式版本号发一次」。结果 feishu 的
+    0.1.101 ~ 0.1.108 连续 8 个版本包内容和上一版**完全相同**，db 1.3.101/1.3.102、
+    ssh 0.1.100 同理。用户看到一串内容相同的版本号，根本分不清哪个真修了东西，
+    而 npm 上的版本发出去就删不掉。
+    → 验证链路请用 --verify；同时脚本现在会**拒绝包代码无改动的发布**
+      （src/ index.ts bin/ 相对 HEAD 没变就报错，除非显式 --force-same-code）。
 
 版本规则（AGENTS.md §1，脚本强制执行）：
     第三段是 **三位整数计数器**（100–999，不带前导零；`0.1.003` 不是合法 semver，npm 会拒）。
@@ -346,6 +356,46 @@ class Edits:
 
 
 # ---------------------------------------------------------------- 文件同步
+
+
+def pkg_code_changed(pkg_dir: str) -> tuple[bool, list[str]]:
+    """包代码（src/ + index.ts + bin/）相对 HEAD 是否有改动。
+
+    动机：历史上有 8 个版本（feishu 0.1.101~0.1.108）是「验证发布脚本」用的空版本，
+    包内容和上一版完全相同。用户看到一串内容相同的版本号，根本分不清哪个真修了东西。
+    这里从机制上堵住：代码没变就不许发（除非显式 --force-same-code）。
+
+    返回 (是否变化, 变化文件列表)。未跟踪文件（??）也算变化——新文件当然是新代码。
+    """
+    rel = os.path.relpath(pkg_dir, REPO)
+    paths = [f"{rel}/src", f"{rel}/index.ts", f"{rel}/bin"]
+    try:
+        out = sh(["git", "status", "--porcelain", "--", *paths], REPO).stdout
+    except SystemExit:
+        return True, []          # git 不可用时不阻塞发布
+    changed = [l[3:].strip() for l in out.split("\n") if l.strip()]
+    if changed:
+        return True, changed
+    # 工作区干净 → 再看相对上次 tag/HEAD 是否已有差异（已 commit 但未发版的情况）
+    try:
+        out2 = sh(["git", "diff", "--name-only", "HEAD~1", "HEAD", "--", *paths], REPO).stdout
+    except SystemExit:
+        return True, []
+    committed = [l.strip() for l in out2.split("\n") if l.strip()]
+    return bool(committed), committed
+
+
+def changelog_body(repo: str, pkg: str, version: str) -> list[str]:
+    """取 CHANGELOG 里某个版本段的正文行（用于判断是不是「验证版/空版本」）。"""
+    path = os.path.join(repo, "CHANGELOG.md")
+    lines = read_text(path).split("\n")
+    head = f"## [{pkg} {version}]"
+    try:
+        start = next(i for i, l in enumerate(lines) if l.startswith(head))
+    except StopIteration:
+        return []
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## [")), len(lines))
+    return [l for l in lines[start + 1:end] if l.strip()]
 
 
 def set_package_version(pkg_dir: str, version: str, edits: Edits, dry: bool) -> bool:
@@ -704,6 +754,23 @@ class Target:
         self.error: str | None = None
 
 
+def check_code_changed(t: Target, force: bool) -> None:
+    """拒绝「包代码无改动」的发布（历史上有 8 个空版本就是这么产生的）。"""
+    changed, files = pkg_code_changed(t.dir)
+    if changed:
+        P.ok(f"{t.pkg}: 代码有改动（{len(files)} 个文件）")
+        return
+    if force:
+        P.warn(f"{t.pkg}: 代码相对 HEAD 无改动，按 --force-same-code 继续（会消耗一个版本号）")
+        return
+    die(
+        f"{t.pkg}: 包代码（src/ index.ts bin/）相对 HEAD 没有任何改动 —— 拒绝发布。\n"
+        f"  这样发出去只会多一个和上一版内容相同的版本，用户分不清哪个真修了东西。\n"
+        f"  · 只想验证发布链路 → 用 --verify（不消耗版本号）\n"
+        f"  · 确实要发同代码的新版 → 加 --force-same-code"
+    )
+
+
 def plan_targets(pkgs: list[str], version: str | None, dry: bool) -> list[Target]:
     """版本计算 + 冲突检查（不写文件）。多包时按包均分进度窗口。"""
     targets: list[Target] = []
@@ -895,12 +962,112 @@ def install_targets(targets: list[Target], args) -> None:
         t.installed = install_into_pi(t.name, t.new, False)
 
 
+def run_verify(pkgs: list[str], args) -> None:
+    """验证发布链路，但**不消耗版本号、不改任何文件、不真发**。
+
+    替代过去「用 0.1.101~0.1.108 这种正式版本号去验证脚本」的做法：
+    那些版本包内容和上一版完全相同，白白占掉 8 个版本号，用户还得逐个排查哪个真修了东西。
+
+    检查项：
+      ① tsc 通过
+      ② 单测通过（含重试）
+      ③ npm pack 能打出预期的产物清单（files 字段是否漏文件）
+      ④ npm publish --dry-run 通过（权限、bin 字段、prepublishOnly 之外的一切打包问题）
+    全程不改 package.json / CHANGELOG / README。
+    """
+    P.phase(0, f"验证发布链路（不改版本、不真发）：{'、'.join(pkgs)}")
+    failed: list[str] = []
+    for i, pkg in enumerate(pkgs):
+        meta = PACKAGES[pkg]
+        pkg_dir = os.path.join(REPO, meta["dir"])
+        name = meta["name"]
+        base = i * (100.0 / len(pkgs))
+        span = 100.0 / len(pkgs)
+        version = read_json(os.path.join(pkg_dir, "package.json"))["version"]
+        P.phase(base, f"{pkg}: 当前版本 {version}（verify 不改它）")
+        try:
+            tsc = os.path.join(pkg_dir, "tsconfig.typecheck.json")
+            if os.path.exists(tsc):
+                code, _ = run_stream(["npx", "tsc", "-p", "tsconfig.typecheck.json"], pkg_dir, mode="summary",
+                                     pct_from=base, pct_to=base + span * 0.3)
+                if code != 0:
+                    raise RuntimeError("typecheck 未通过")
+                P.ok("typecheck 通过")
+
+            attempts = 1 + max(0, args.test_retries)
+            ok = False
+            for attempt in range(1, attempts + 1):
+                code, out = run_stream(["npm", "test", "--", "--test-reporter=tap"], pkg_dir, mode="summary",
+                                       pct_from=base + span * 0.3, pct_to=base + span * 0.55)
+                fails = re.search(r"^# fail (\d+)$", out, re.M)
+                if code == 0 and not (fails and int(fails.group(1)) > 0):
+                    m = re.search(r"^# tests (\d+)$", out, re.M)
+                    P.ok(f"单测 {m.group(1) if m else '?'} 条通过" + (f"（第 {attempt} 次尝试）" if attempt > 1 else ""))
+                    ok = True
+                    break
+                if attempt < attempts:
+                    P.warn(f"单测失败，重试 {attempt}/{attempts - 1}")
+            if not ok:
+                raise RuntimeError("单测未通过")
+
+            # npm pack：验证 files 字段没漏文件（真发出去缺文件是线上事故）
+            P.phase(base + span * 0.55, f"{pkg}: npm pack 产物校验")
+            pack = subprocess.run(["npm", "pack", "--dry-run", "--json", "--ignore-scripts"],
+                                  cwd=pkg_dir, capture_output=True, text=True,
+                                  env={**os.environ, "npm_config_registry": REGISTRY})
+            if pack.returncode != 0:
+                raise RuntimeError(f"npm pack 失败：{pack.stderr.strip()[:400]}")
+            try:
+                info = json.loads(pack.stdout)[0]
+            except (ValueError, IndexError):
+                raise RuntimeError(f"npm pack 输出无法解析：{pack.stdout[:300]}")
+            files = [f["path"] for f in info.get("files", [])]
+            # 关键文件必须在产物里：包入口 + 源码目录
+            must = [p for p in ("index.ts",) if p]
+            for m_ in must:
+                if m_ not in files:
+                    raise RuntimeError(f"产物缺 {m_}（files 字段漏了？）")
+            if not any(f.startswith("src/") for f in files):
+                raise RuntimeError("产物缺 src/（files 字段漏了？）")
+            P.ok(f"npm pack：{len(files)} 个文件，{info.get('size', 0) / 1024:.0f}KB（解压 {info.get('unpackedSize', 0) / 1024:.0f}KB）")
+
+            # npm publish --dry-run：真正的「链路」验证（权限、bin 清洗、打包规范）
+            P.phase(base + span * 0.75, f"{pkg}: npm publish --dry-run")
+            pub = subprocess.run(["npm", "publish", "--dry-run", "--ignore-scripts", "--registry", REGISTRY],
+                                 cwd=pkg_dir, capture_output=True, text=True,
+                                 env={**os.environ, "npm_config_registry": REGISTRY})
+            if pub.returncode != 0:
+                tail = "\n".join([l for l in (pub.stdout + pub.stderr).splitlines() if l.strip()][-12:])
+                raise RuntimeError(f"npm publish --dry-run 失败：\n{tail}")
+            warns = [l for l in (pub.stdout + pub.stderr).splitlines() if "warn" in l.lower()]
+            for w in warns[:5]:
+                P.warn(w.strip())
+            P.ok(f"{name}@{version} publish --dry-run 通过（未真正上传）")
+        except (RuntimeError, SystemExit) as e:
+            failed.append(pkg)
+            P.line(f"{pkg}: 验证失败 — {e}", color=C_RED)
+
+    P.phase(100, "验证完成" if not failed else "验证有失败")
+    for pkg in pkgs:
+        P.line(f"{pkg:<7} {'✓ 通过' if pkg not in failed else '✗ 失败'}（版本未变、未上传）",
+               color=C_GREEN if pkg not in failed else C_RED)
+    if failed:
+        sys.exit(1)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="发布 @nsyan/{db,ssh,feishu}（支持多包顺序发布）")
     ap.add_argument("packages", nargs="*", choices=sorted(PACKAGES), help="要发布的包（可多个）")
     ap.add_argument("--all", action="store_true", help="发布全部三个包")
     ap.add_argument("--version", help="指定版本（多包时要求各包当前 patch 相同）")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不改文件、不发布")
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="验证发布链路：跑 tsc/单测 + npm publish --dry-run + npm pack 校验产物，"
+        "**不改版本号、不写 CHANGELOG、不真发**（替代过去用正式版本号验证的做法）",
+    )
+    ap.add_argument("--force-same-code", action="store_true", help="包代码无改动也允许发布（默认拒绝）")
     ap.add_argument("--no-install", action="store_true", help="发完不更新本机 pi 插件")
     ap.add_argument("--otp", help="TOTP 一次性验证码（不给则走网页授权）")
     ap.add_argument("--allow-empty", action="store_true", help="CHANGELOG 的 Unreleased 为空也发")
@@ -948,12 +1115,33 @@ def main() -> None:
             )
         P.ok(f"已登录：{who.stdout.strip()}")
 
+    if args.verify:
+        run_verify(pkgs, args)
+        return
+
     P.phase(2, "版本计算")
     if args.version and len(pkgs) > 1:
         P.warn("多包时 --version 会应用到每个包（各包当前 patch 必须一致才合理）")
     targets = plan_targets(pkgs, args.version, args.dry_run)
     for t in targets:
         P.info(f"{t.pkg}: {t.old} → {t.new}（{t.reason}）")
+
+    # 代码没改动就别发（dry-run 只提示不拦，方便预演）
+    for t in targets:
+        changed, files = pkg_code_changed(t.dir)
+        if changed:
+            P.ok(f"{t.pkg}: 代码有改动（{len(files)} 个文件）")
+        elif args.force_same_code:
+            P.warn(f"{t.pkg}: 代码相对 HEAD 无改动，按 --force-same-code 继续（会消耗一个版本号）")
+        elif args.dry_run:
+            P.warn(f"{t.pkg}: 代码相对 HEAD 无改动 —— 真发会被拒绝（用 --verify 验证链路，或 --force-same-code 强发）")
+        else:
+            die(
+                f"{t.pkg}: 包代码（src/ index.ts bin/）相对 HEAD 没有任何改动 —— 拒绝发布。\n"
+                f"  这样发出去只会多一个和上一版内容相同的版本，用户分不清哪个真修了东西。\n"
+                f"  · 只想验证发布链路 → 用 --verify（不消耗版本号、不改文件）\n"
+                f"  · 确实要发同代码的新版 → 加 --force-same-code"
+            )
 
     locks: list[str] = []
     try:

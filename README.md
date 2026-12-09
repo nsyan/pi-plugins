@@ -86,9 +86,12 @@ pnpm --filter @nsyan/ssh typecheck
 
 ```bash
 scripts/release.py feishu --dry-run      # 只看计划：改哪些文件、发哪个版本
+scripts/release.py feishu --verify       # 验证发布链路：tsc + 单测 + npm pack + publish --dry-run
+                                         #   **不改版本号、不写 CHANGELOG、不真发**
 scripts/release.py feishu                # 真发：bump → 改 CHANGELOG/README → tsc+单测 → publish → 等生效 → pi install
 scripts/release.py db --version 1.3.101  # 指定版本/重入（中途失败重跑用）
 scripts/release.py ssh --no-install      # 发完不动本机 pi 插件
+scripts/release.py db --force-same-code  # 包代码无改动时强发（默认拒绝，见下）
 ```
 
 脚本替你守住仓库约定，并处理发布链路上那几个坑：
@@ -96,6 +99,7 @@ scripts/release.py ssh --no-install      # 发完不动本机 pi 插件
 | 环节 | 脚本做的事 |
 |---|---|
 | 版本号 | 第三段是**三位计数器**（100–999，不补零）：每次严格 +1（`0.1.325 → 0.1.326`）；第三段 <100 的包**一次性**基线对齐到 `100`；到 `999` 后回卷 `minor+1 / 100`。`0.1.003` 这类补零写法会被拒绝（不是合法 semver）；`--version` 传当前版本时按「重入」处理 |
+| 内容校验 | 包代码（`src/` `index.ts` `bin/`）相对 HEAD 无改动 → **拒绝发布**（`--force-same-code` 可绕过）。防止再产生内容相同的空版本 |
 | CHANGELOG | 把 `[Unreleased]` 正文搬成 `## [<pkg> <ver>] - <日期>`；章节已存在则跳过 |
 | 根 README | 自动替换「当前版本」里的包版本号、回填用例数（**该版本的要点描述仍需人工补一句**） |
 | 测试 | `tsc -p tsconfig.typecheck.json` + `npm test -- --test-reporter=tap`（借 TAP 的完成条数算真实百分比），不过就中止并回滚 |
