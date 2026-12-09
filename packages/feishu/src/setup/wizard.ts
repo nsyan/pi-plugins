@@ -325,9 +325,9 @@ async function showDone(ctx: WizardCtx, deps: WizardDeps): Promise<void> {
     `daemon：${describeDaemon(s.daemon)}`,
     "",
     "在飞书里直接发消息就是对话。常用命令：",
-    "/new [路径]  新建会话    /resume  恢复历史会话",
-    "/browse     只读回放    /model   切模型",
-    "/stop       停止生成    /forget  解除绑定",
+    "/new [路径]  新建会话     /sessions  会话列表",
+    "/replay     只读回放     /model     切模型",
+    "/stop       停止生成     /unbind    解除绑定",
   ];
   ctx.ui.setWidget?.("feishu-done", lines);
   ctx.ui.notify("pi-feishu 已就绪，去飞书发消息吧。", "success");

@@ -205,7 +205,22 @@ export function groupByProject(entries: IndexEntry[]): Map<string, IndexEntry[]>
   return m;
 }
 
-/** 当前项目下的会话，按修改时间倒序（/resume 默认视图） */
+/**
+ * 会话的「给人看」名字。
+ * pi 的会话文件名是 `<ISO 时间戳>_<uuid>.jsonl`，直接显示给用户就是一串 id（实际被吐槽过）。
+ * 优先级：命名 > 首条消息摘要 > 有意义的文件名 > 「新会话（未命名）」。
+ */
+export function displayName(entry: IndexEntry | undefined, sessionPath?: string): string {
+  if (entry?.name?.trim()) return entry.name.trim();
+  const first = entry?.firstMessage?.trim();
+  if (first) return first.length > 30 ? `${first.slice(0, 30)}…` : first;
+  if (!sessionPath) return "（未绑定）";
+  const base = sessionPath.split("/").pop()?.replace(/\.jsonl$/i, "") ?? "";
+  if (/^\d{4}-\d\d-\d\dT[\d-]+Z_/.test(base) || /^[0-9a-f]{8}-[0-9a-f]{4}/i.test(base)) return "新会话（未命名）";
+  return base || "新会话（未命名）";
+}
+
+/** 当前项目下的会话，按修改时间倒序（/sessions 默认视图） */
 export function listByCwd(entries: IndexEntry[], cwd: string): IndexEntry[] {
   return entries.filter((e) => e.cwd === cwd).sort((a, b) => (b.modified ?? "").localeCompare(a.modified ?? ""));
 }

@@ -17,6 +17,7 @@ import {
   MENU_OVERFLOW,
   MODEL_LEVELS,
 } from "../src/cards/build";
+import { parseInbound } from "../src/feishu/inbound";
 
 /**
  * 2.0 结构 lint：把「传了 1.0 字段会整卡发不出去」的坑变成测试。
@@ -200,11 +201,11 @@ test("菜单卡：4 主按钮（2×2）+ overflow 5 项，9 个动作一个不�
   assert.match(card.body.elements[0].content, /当前会话.*guard 风险评估.*模型.*deepseek-v4\.1.*high/);
 });
 
-test("菜单卡未绑定：标签为「未绑定」+ 提示 /new /resume", () => {
+test("菜单卡未绑定：标签为「未绑定」+ 提示 /new /sessions", () => {
   const card: any = buildMenuCard({ bound: false });
   assertClean(card, "菜单卡(未绑定)");
   assert.equal(card.header.text_tag_list[0].text.content, "未绑定");
-  assert.match(card.body.elements[0].content, /未绑定.*\/new.*\/resume/);
+  assert.match(card.body.elements[0].content, /未绑定.*\/new.*\/sessions/);
   assert.equal(card.header.subtitle.content, "pi · 未绑定", "无项目时用 pi 兜底");
 });
 
@@ -237,18 +238,41 @@ test("项目列表卡：行 = 整行进入项目 + 行内「进入」按钮，�
     assert.equal(r.elements[0].columns[0].width, "weighted");
     assert.equal(r.elements[0].columns[1].width, "auto");
     // 整行点击 = 进入该项目
-    assert.equal(r.behaviors[0].value.a, "resume_project");
+    assert.equal(r.behaviors[0].value.a, "sessions_project");
   }
   // 「最近」行置顶且无「进入」按钮之外的特例；绑定项目行白底 + 无按钮
   assert.equal(rows[0].behaviors[0].value.cwd, "p:__all__");
   assert.equal(nodes(rows[1], "button").length, 0);
   assert.equal(rows[1].background_style, "white");
   assert.equal(nodes(rows[0], "button")[0].text.content, "进入");
-  assert.equal(nodes(rows[0], "button")[0].behaviors[0].value.a, "resume_project");
+  assert.equal(nodes(rows[0], "button")[0].behaviors[0].value.a, "sessions_project");
 
-  // 翻页走 resume_projects（不是会话级 resume_page）
+  // 翻页走 sessions_projects（不是会话级 sessions_page）
   const next = nodes(card, "button").find((b: any) => b.text.content === "下一页");
-  assert.deepEqual(val(next), { a: "resume_projects", page: 1, kw: "" });
+  assert.deepEqual(val(next), { a: "sessions_projects", page: 1, kw: "" });
+});
+
+test("项目列表卡：带关键词时 kw 必须随行带到会话列表（回归：以前点进去搜索就丢了）", () => {
+  const card: any = buildProjectListCard({
+    rows: [{ value: "p:/w/a", name: "a", meta: "3 个会话", bound: false }],
+    page: 0,
+    pages: 1,
+    totalProjects: 1,
+    totalSessions: 3,
+    keyword: "部署",
+  });
+  assertClean(card, "项目列表卡(关键词)");
+  // 提示词说明是「只列命中项目」
+  const notes = card.body.elements.filter((e: any) => e.tag === "div" && e.text?.tag === "plain_text").map((e: any) => e.text.content);
+  assert.ok(notes.some((t: string) => /只列出命中的项目/.test(t)), `提示未更新：${notes.join("|")}`);
+  // 整行回调与「进入」按钮都带 kw
+  const r = nodes(card, "interactive_container")[0];
+  assert.equal(r.behaviors[0].value.a, "sessions_project");
+  assert.equal(r.behaviors[0].value.kw, "部署");
+  assert.equal(nodes(r, "button")[0].behaviors[0].value.kw, "部署");
+  // 无关键词时不带空 kw（避免 url/值噪音）
+  const plain: any = buildProjectListCard({ rows: [{ value: "p:/w/a", name: "a", meta: "1", bound: false }], page: 0, pages: 1, totalProjects: 1, totalSessions: 1 });
+  assert.equal(nodes(plain, "interactive_container")[0].behaviors[0].value.kw, undefined);
 });
 
 test("会话列表卡：行 = 整行回放 + 行内「继续」，带「返回项目」", () => {
@@ -274,7 +298,7 @@ test("会话列表卡：行 = 整行回放 + 行内「继续」，带「返回�
     assert.equal(r.has_border, true);
     assert.equal(r.corner_radius, "8px");
     // 整行 = 只读回放
-    assert.deepEqual(r.behaviors[0].value.a, "browse");
+    assert.deepEqual(r.behaviors[0].value.a, "replay");
     const cs = r.elements[0];
     assert.equal(cs.tag, "column_set");
     assert.equal(cs.flex_mode, "none");
@@ -294,10 +318,10 @@ test("会话列表卡：行 = 整行回放 + 行内「继续」，带「返回�
 
   // 翻页按钮带回当前项目，避免翻页跳回别的项目
   const next = nodes(card, "button").find((b: any) => b.text.content === "下一页");
-  assert.deepEqual(val(next), { a: "resume_page", page: 1, kw: "", cwd: "p:/Users/sny/pi-plugins" });
+  assert.deepEqual(val(next), { a: "sessions_page", page: 1, kw: "", cwd: "p:/Users/sny/pi-plugins" });
   // 回上一级
   const back = nodes(card, "button").find((b: any) => b.text.content === "返回项目");
-  assert.deepEqual(val(back), { a: "resume_projects", page: 0, kw: "" });
+  assert.deepEqual(val(back), { a: "sessions_projects", page: 0, kw: "" });
   assert.equal(card.header.text_tag_list[0].text.content, "绑定中：db 方言重构");
 });
 
@@ -315,9 +339,19 @@ test("/help 卡：纯文字命令清单，与「菜单」按钮面板分开", ()
   assert.equal(card.header.title.content, "Pi 命令清单");
   assert.equal(nodes(card, "button").length, 0, "帮助卡不给按钮，避免与菜单卡重复");
   assert.equal(nodes(card, "overflow").length, 0);
-  const text = card.body.elements.filter((e: any) => e.tag === "markdown").map((e: any) => e.content).join("\n");
-  for (const cmd of ["/new", "/resume", "/switch", "/name", "/model", "/stop", "/steer", "/browse", "/export", "/forget"]) {
+  const text = card.body.elements
+    .map((e: any) => (e.tag === "markdown" ? e.content : e.tag === "div" && e.text?.tag === "plain_text" ? e.text.content : ""))
+    .filter(Boolean)
+    .join("\n");
+  for (const cmd of ["/new", "/sessions", "/switch", "/name", "/model", "/stop", "/steer", "/replay", "/export", "/unbind"]) {
     assert.match(text, new RegExp(cmd.replace("/", "\\/")), `命令清单缺 ${cmd}`);
+  }
+  // 旧名要告知仍可用，不能让人以为敲 /resume 就报未知命令
+  assert.match(text, /旧名 \/resume \/browse \/forget 仍可用/);
+  // 帮助卡里的每条命令必须能被 parser 真的识别（防止文档写了但代码没实现）
+  const heads = [...text.matchAll(/`(\/[a-z]+)/g)].map((m) => m[1]);
+  for (const h of new Set(heads)) {
+    assert.notEqual((parseInbound(h) as any).command.name, "unknown", `帮助卡列了未实现的命令 ${h}`);
   }
   // 快捷词也要能自查到
   assert.match(text, /菜单/);
@@ -418,7 +452,7 @@ test("已完成卡：3 个操作（一行）+ overflow 次要操作 + 截断引�
   assert.ok(grid, "3 个操作排一行");
   assert.deepEqual(nodes(card, "button").map((b: any) => b.text.content), ["继续", "回放", "从这里重试"]);
   const ovf = nodes(card, "overflow")[0];
-  assert.deepEqual(ovf.options.map((o: any) => o.value), ["cmd:export", "cmd:name", "cmd:forget"]);
+  assert.deepEqual(ovf.options.map((o: any) => o.value), ["cmd:export", "cmd:name", "cmd:unbind"]);
   // 工具行不带 emoji
   const toolMd = card.body.elements[0];
   assert.equal(toolMd.tag, "markdown");
@@ -457,4 +491,24 @@ test("占用卡：红色 + 只读出口 + 有暂存文本时给「重发这条�
   const noPreview: any = buildBusyCard({ reason: "会话未绑定" });
   assertClean(noPreview, "占用卡(无暂存)");
   assert.deepEqual(nodes(noPreview, "button").map((b: any) => b.text.content), ["只读查看该会话"], "没有暂存文本就不给重发按钮");
+});
+
+test("菜单卡：带项目列表时，动作一个不少且项目行可直接点进", () => {
+  const card: any = buildMenuCard(
+    { project: "pi-plugins", sessionName: "新会话（未命名）", bound: true },
+    { rows: [
+      { value: "p:/w/a", name: "a项目", meta: "3 个会话 · 最近 今天 10:20", bound: true },
+      { value: "p:/w/b", name: "b项目", meta: "1 个会话", bound: false },
+    ], total: 43 },
+  );
+  assertClean(card, "菜单卡+项目");
+  // 原有 9 个动作仍在
+  const overflow = nodes(card, "overflow")[0];
+  assert.equal(overflow.options.length, 5);
+  assert.equal(nodes(card, "button").length >= 4, true);
+  // 项目行：整行回调 sessions_project
+  const rows = nodes(card, "interactive_container");
+  assert.equal(rows.length, 2);
+  assert.equal(val(rows[0]).a, "sessions_project");
+  assert.match(JSON.stringify(card), /共 43 个/);
 });

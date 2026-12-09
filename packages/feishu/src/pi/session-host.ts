@@ -145,7 +145,7 @@ export class SessionHost {
    */
   precheck(key: string): { status: "ok" } | PromptOutcome {
     const hosted = this.#pool.get(key);
-    if (!hosted) return { status: "busy", reason: "会话未绑定（先 /new 或 /resume）" };
+    if (!hosted) return { status: "busy", reason: "会话未绑定（先 /new 或 /sessions）" };
     const fpCheck = this.#opts.fingerprints.check(hosted.sessionPath);
     if (fpCheck === "changed") {
       // 外部写入方（终端 pi / pi-web）是连续 append：文件刚被动过就重 open 可能读到半截行。
@@ -208,7 +208,7 @@ export class SessionHost {
     await this.#pool.get(key)?.session.abort();
   }
 
-  /** /forget、/switch：主动释放（abort → dispose → ownership 释放） */
+  /** /unbind、/switch：主动释放（abort → dispose → ownership 释放） */
   async release(key: string): Promise<boolean> {
     return this.#pool.delete(key);
   }

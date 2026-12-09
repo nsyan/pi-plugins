@@ -537,7 +537,14 @@ def publish(pkg_dir: str, name: str, version: str, otp: str | None, dry: bool) -
         for line in ANSI_RE.sub("", joined).split("\n")[-20:]:
             if line.strip():
                 P.info(f"│ {line.strip()}")
-        die(f"publish 失败（退出码 {code}）")
+        tail_txt = "\n".join(ANSI_RE.sub("", joined).splitlines()[-12:])
+        if "E404" in joined or "401" in joined:
+            die(
+                "publish 被拒：npm 登录态可能已过期（表现为 E404「not in this registry」或 401）。\n"
+                "  修复：npm login --auth-type=web --registry=https://registry.npmjs.org 后重跑本脚本\n"
+                f"{tail_txt}"
+            )
+        die(f"publish 失败（退出码 {code}）\n{tail_txt}")
     if already and code != 0:
         P.warn("该版本在 registry 已存在 → 按幂等处理，继续校验")
     else:
@@ -770,9 +777,10 @@ def release_target(t: Target, args, run_done: list[Target]) -> None:
         publish(pkg_dir, name, t.new, args.otp, False)
         t.published = True
     except SystemExit:
-        if edits.changed:
+        n = len(edits.changed)   # rollback() 会清空列表，先取
+        if n:
             edits.rollback()
-            P.warn(f"{t.pkg}: 已回滚 {len(edits.changed)} 个文件")
+            P.warn(f"{t.pkg}: 已回滚 {n} 个文件")
         raise
     finally:
         P.end_pkg()
@@ -812,6 +820,71 @@ def wait_targets_parallel(targets: list[Target], args, partial: bool = False) ->
         P.warn(f"这些包在 npm 主站仍看不到：{'、'.join(missing)}")
 
 
+def restart_feishu_daemon(targets: list[Target], args) -> bool:
+    """pi install 只换了磁盘上的代码；正在跑的 daemon 仍是旧代码，必须重启才生效。
+    已注册系统服务时走服务重启；否则调用已安装包的 restart；本来没跑就不管。"""
+    t = next((x for x in targets if x.pkg == "feishu" and x.installed), None)
+    if not t or args.dry_run or args.no_restart:
+        return False
+    P.phase(97, "重启飞书常驻服务（让新版本生效）")
+
+    home = os.path.expanduser("~")
+    plist = os.path.join(home, "Library", "LaunchAgents", "com.nsyan.pi-feishu.plist")
+    unit = os.path.join(home, ".config", "systemd", "user", "pi-feishu.service")
+    action = None
+    try:
+        if os.path.exists(plist) and shutil.which("launchctl"):
+            subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.nsyan.pi-feishu"], check=True, capture_output=True, text=True)
+            action = "系统服务（launchd）已重启"
+        elif os.path.exists(unit) and shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "restart", "pi-feishu.service"], check=True, capture_output=True, text=True)
+            action = "系统服务（systemd）已重启"
+    except subprocess.CalledProcessError as e:
+        P.warn(f"系统服务重启失败：{(e.stderr or '').strip()[:120]}")
+
+    if not action:
+        pid_path = os.path.join(home, ".pi", "agent", "feishu", "daemon.pid")
+        running = False
+        try:
+            pid = int(open(pid_path, encoding="utf-8").read().strip() or 0)
+            os.kill(pid, 0)
+            running = True
+        except (OSError, ValueError):
+            running = False
+        if not running:
+            P.info("daemon 当前没在跑，跳过重启（下次会话启动会自动拉起）")
+            return False
+        node = shutil.which("node") or "node"
+        bin_js = os.path.join(home, ".pi", "agent", "npm", "node_modules", "@nsyan", "feishu", "bin", "pi-feishu.mjs")
+        if not os.path.exists(bin_js):
+            P.warn("找不到已安装的 CLI，请手动 pi-feishu restart")
+            return
+        code, _ = run_stream([node, bin_js, "restart"], home, mode="summary")
+        if code != 0:
+            P.warn("daemon 重启失败，看 /feishu logs")
+            return False
+        action = "已重启用新版本"
+
+    status_path = os.path.join(home, ".pi", "agent", "feishu", "status.json")
+    deadline = time.time() + 30
+    last = ""
+    while time.time() < deadline:
+        try:
+            st = read_json(status_path)
+        except (OSError, json.JSONDecodeError):
+            st = {}
+        if st.get("wsReady"):
+            P.ok(f"{action}：ws=connected（pid={st.get('pid')}）")
+            return True
+        state = st.get("wsState") or "starting"
+        if state != last:
+            last = state
+            P.info(f"等待 daemon 连上飞书…（{state}）")
+        time.sleep(2)
+    P.warn(f"{action}，但 30s 内未见 ws=connected；看 /feishu logs")
+    return True
+
+
 def install_targets(targets: list[Target], args) -> None:
     """pi install 必须串行：三个包都装进 ~/.pi/agent/npm 同一棵树。"""
     if args.no_install or args.dry_run:
@@ -837,6 +910,7 @@ def main() -> None:
     ap.add_argument("--progress-json", help="NDJSON 进度路径（默认 /tmp/pi-release-<时间>-<包>.ndjson）")
     ap.add_argument("--test-retries", type=int, default=1, help="单测偶发失败的重试次数（默认 1）")
     ap.add_argument("--keep-going", action="store_true", help="某个包失败后继续发剩下的包")
+    ap.add_argument("--no-restart", action="store_true", help="装完不重启飞书常驻服务（默认重启，让新版本生效）")
     args = ap.parse_args()
 
     pkgs = [p for p in PACKAGES if p in PACKAGES] if args.all else list(dict.fromkeys(args.packages))
@@ -861,6 +935,18 @@ def main() -> None:
     branch = sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], REPO).stdout.strip()
     dirty = [l for l in sh(["git", "status", "--porcelain"], REPO).stdout.split("\n") if l.strip()]
     P.info(f"分支 {branch}，未提交改动 {len(dirty)} 项")
+
+    if not args.dry_run:
+        P.phase(2, "检查 npm 登录态")
+        who = subprocess.run(["npm", "whoami", "--registry", REGISTRY], capture_output=True, text=True)
+        if who.returncode != 0:
+            die(
+                "npm 登录态无效（token 过期）：\n"
+                f"  {who.stderr.strip().splitlines()[-1] if who.stderr.strip() else '401 Unauthorized'}\n"
+                "  修复：npm login --auth-type=web --registry=https://registry.npmjs.org\n"
+                "  （注意：登录态过期时 npm publish 会报 E404「not in this registry」，极易误判成包不存在）"
+            )
+        P.ok(f"已登录：{who.stdout.strip()}")
 
     P.phase(2, "版本计算")
     if args.version and len(pkgs) > 1:
@@ -893,6 +979,7 @@ def main() -> None:
             if published:
                 wait_targets_parallel(published, args, partial=bool(failed))
                 install_targets(published, args)
+                restarted = restart_feishu_daemon(published, args)
 
         P.phase(100, "完成" if not failed else "结束（有失败）")
         if failed:
@@ -901,12 +988,18 @@ def main() -> None:
             line = f"{t.pkg:<7} {t.new:<8}"
             if args.dry_run:
                 line += "（dry-run）"
+            elif t.error:
+                line += "✗ 失败（未发布）"
+            elif t.published:
+                line += "✓ 已发布" + (f" · 已安装 {t.installed}" if t.installed else "")
             else:
-                line += "✓ published" + (f" · installed {t.installed}" if t.installed else "")
+                line += "— 未发布"
             P.line(line, color=C_GREEN if not t.error else C_YELLOW)
         P.info(f"总耗时 {elapsed()}；完整进度见 {log_path}")
         if not args.dry_run:
-            P.info("新版本要生效：pi TUI 里 /reload，pi-web 点「重新加载会话」")
+            if restarted:
+                P.info("daemon 已自动重启")
+            P.info("扩展部分要生效：TUI 里 /reload（或 /feishu reload）、pi-web 点「重新加载会话」或新开一个会话")
             P.info("别忘了 git commit（仓库约定 @other type(scope): 标题 + 编号正文）")
     finally:
         for lock in locks:

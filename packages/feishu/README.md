@@ -141,25 +141,27 @@ node <包目录>/scripts/grant-scopes.mjs
 | 命令 | 作用 |
 |---|---|
 | `/new [路径]` | 新建会话并绑定到这个单聊（不带路径用配置的默认项目） |
-| `/resume` | **会话列表**：先选项目（20 项/页，有活跃会话的在前，项目行带 `📌N` 置顶计数），再选会话（20 条/页，置顶会话浮顶标 `📌 置顶`） |
-| `/resume 关键词` | 在项目里搜名称 / 首条 / 项目路径（命中结果内置顶仍浮顶） |
-| `/resume all` | 直接进「最近」跨项目视图 |
+| `/sessions` | **会话列表**：先选项目（20 项/页，有活跃会话的在前，项目行带 `📌N` 置顶计数），再选会话（20 条/页，置顶会话浮顶标 `📌 置顶`） |
+| `/sessions 关键词` | 跨项目搜会话名 / 首条消息 / 项目路径，直接出命中列表（搜不到会明确说清只查索引字段） |
+| `/sessions all` | 直接进「最近」跨项目视图 |
 
 置顶状态与 pi-web **同源共享**：只读 `~/.pi/agent/pi-web-session-state.json` 的 `pinnedAt`（owner 是 pi-web，飞书侧不写），在 pi-web 里置顶/取消后，飞书列表下次渲染即生效。
 | `/switch 名称` / `/switch #3` | 切换绑定的会话（`#序号` 对应当前页 20 条） |
 | `/name 名称` | 给当前会话命名（写入会话文件，列表标题立即生效） |
 | `/model` | 切模型 / 思考强度 |
-| `/browse [chat\|full\|thinking]` | 只读回放；卡片里点「从这里继续」可分叉 |
+| `/replay [chat\|full\|thinking]` | 只读回放；卡片里点「从这里继续」可分叉 |
 | `/stop` | 停止当前生成 |
 | `/steer 文本` | 插话（本轮中途插入，不排队） |
 | `/export` | 导出 HTML |
-| `/forget` | 解除绑定（**不动**会话文件，`/resume` 可再打开） |
+| `/unbind` | 解除绑定（**不动**会话文件，`/sessions` 可再打开） |
 | `/help` 或 `帮助` | **命令清单**（纯文字） |
 | `菜单` 或 `menu` | **按钮面板**（不背命令也能点） |
 
+**命令名就是动作**：`sessions` 出会话列表、`replay` 只读回放、`unbind` 解除绑定。旧名 `/resume` `/browse` `/forget` 保留为**别名**（老习惯与已发出去的卡片不会失效），新老混用也认。
+
 `/help` 与 `菜单` 是两件事：前者是命令说明书，后者是操作按钮面板。
 
-输入框左侧的机器人原生菜单（`pnpm --filter @nsyan/feishu bot-menu` 配置一次）把 `/new` `/resume` `/browse` `/model` `/stop` 钉在聊天里，手机/PC 都是原生控件。
+输入框左侧的机器人原生菜单（`pnpm --filter @nsyan/feishu bot-menu` 配置一次）把 `/new` `/sessions` `/replay` `/model` `/stop` 钉在聊天里，手机/PC 都是原生控件。
 
 绑定关系存在 `~/.pi/agent/feishu/bindings.json`，daemon 重启后自动恢复。
 
@@ -222,6 +224,30 @@ node packages/feishu/bin/pi-feishu.mjs setup
 `pi-feishu doctor` 会逐项检查：凭据文件 0600、config 合法、TS 运行时可用、pi 包 ≥1.8.0、凭据可连（`bot/v3/info`）、会话索引可扫、Node ≥20。
 
 ---
+
+## 更新后谁需要重载
+
+`pi install` 只换磁盘上的代码，**已经在跑的东西不会自己换**：
+
+| 部分 | 需要做什么 | 能否自动 |
+|---|---|---|
+| **daemon（常驻服务）** | 重启 | ✅ **自动**：`scripts/release.py` 装完会重启（launchd/systemd 已注册时走服务重启，否则调用 `pi-feishu restart`），并轮询到 `ws=connected` |
+| **扩展（pi 进程内的 `/feishu`、面板）** | reload | ❌ 不能自动：`pi` 没有 reload 子命令，`reload()` 只在**命令上下文**可用，pi-web 也没暴露可 HTTP 调用的 reload 路由。可选：`/reload`、`/feishu reload`（等价，且会提示），或**新开一个会话**（新会话本来就用新版） |
+
+## 常驻服务怎么起（不用每次手动）
+
+daemon 是**独立常驻进程**（收飞书消息靠它），插件只自动加载「扩展」那一半。三种方式，任选：
+
+| 方式 | 命令 | 效果 |
+|---|---|---|
+| **自动拉起**（默认开） | 无（pi 启动时自动） | 打开 pi 会话时若发现 daemon 没跑就自动启动；关掉：`config.json` 里 `"autoStartDaemon": false` 或环境变量 `FEISHU_NO_AUTOSTART=1` |
+| **注册系统服务**（推荐，一次就好） | `pi-feishu service install` | launchd(macOS)/systemd(Linux) 托管：**开机自启 + 崩溃自动重启**；`status` 查看、`uninstall` 取消 |
+| 手动 | `pi-feishu start --detach` | 临时起一次，重启机器后没了 |
+
+```bash
+pi-feishu service status      # 已注册并运行？
+pi-feishu service install     # 注册（会写 ~/Library/LaunchAgents/ 或 ~/.config/systemd/user/）
+```
 
 ## 配置与状态文件
 

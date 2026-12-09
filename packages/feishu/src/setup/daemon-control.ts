@@ -13,6 +13,41 @@ import { loadCredentials } from "../core/credentials.js";
 import { daemonState } from "../core/daemon-state.js";
 import { resolveHostPackageDir } from "../pi/host-sdk.js";
 
+export type EnsureAction = "already-running" | "started" | "no-credentials" | "disabled" | "failed";
+
+export interface EnsureResult {
+  action: EnsureAction;
+  pid?: number;
+  message?: string;
+}
+
+export interface EnsureOptions {
+  configDir: string;
+  /** false = 只判定不真的 spawn（单测用） */
+  spawn?: boolean;
+  /** 读取的配置对象里是否允许自动启动（缺省允许） */
+  autoStart?: boolean;
+  env?: NodeJS.ProcessEnv;
+  packageRoot?: string;
+}
+
+/**
+ * 会话启动时的「守护检查」：daemon 没跑且凭据齐全就自动拉起。
+ * 这样「装一次插件」之后不用每次手动 start（之前的设计缺陷）。
+ */
+export async function ensureDaemonRunning(opts: EnsureOptions): Promise<EnsureResult> {
+  const env = opts.env ?? process.env;
+  if (opts.autoStart === false || env.FEISHU_NO_AUTOSTART === "1") return { action: "disabled" };
+
+  const cur = daemonState(opts.configDir);
+  if (cur.state === "running") return { action: "already-running", pid: cur.pid };
+  if (!loadCredentials(opts.configDir)) return { action: "no-credentials" };
+  if (opts.spawn === false) return { action: "started" };
+
+  const r = await startDaemon({ configDir: opts.configDir, packageRoot: opts.packageRoot });
+  return r.ok ? { action: "started", pid: r.pid, message: r.error } : { action: "failed", message: r.error };
+}
+
 export interface StartResult {
   ok: boolean;
   pid?: number;

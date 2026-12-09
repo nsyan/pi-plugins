@@ -4,7 +4,39 @@
 
 ## [Unreleased]
 
-> 暂无未发布改动。
+### Changed（packages/feishu）—— 命令名与动作对齐（B 方案）
+
+- **重命名三个词不达意的命令**：`/resume` → **`/sessions`**（出来的是会话列表，不是「恢复」）、`/browse` → **`/replay`**（只读回放，pi 里没有 browse 这个概念）、`/forget` → **`/unbind`**（只解绑、不删会话文件，`forget` 容易被理解成删除）
+- **旧名全部保留为别名**：`/resume` `/browse` `/forget` 照旧可用（含大写形式）。**卡片回调也做双向兼容**：旧卡片上的 `browse` / `resume_page` / `resume_projects` / `resume_project` / `cmd:forget` 仍能被新 daemon 处理——只改新卡片的话，用户手机上那些已发出的卡片会点成死按钮（飞书不会重发）
+- **`/resume current` 这个空参数删掉**：解析了却从没被用过；现在 `current` 会被当关键词搜索，行为可预期
+- **同步面**：`parseInbound` 命令表与中文别名、`/help` 卡、菜单卡与 overflow、向导就绪提示、机器人原生菜单（`scripts/configure-bot-menu.mjs`）、README 命令表
+
+### Fixed（packages/feishu）—— `/sessions 关键词` 搜不出东西
+
+- **关键词在项目列表页被丢掉（真 bug）**：以前带关键词时只是给项目卡加一句提示「先在项目里找」，**项目本身完全不过滤**；即使点进项目，`kw` 也没随回调带下去 → 文档写的「按名称 / 首条 / 项目路径搜索」实际搜不到任何东西
+- **现在的行为**：`/sessions 关键词` 直接进**跨项目命中列表**；项目卡翻页/返回时按 项目名 / 项目路径 / 组内会话名与首条消息过滤项目，并把 `kw` 带进项目回调
+- **命中 0 条不再给空卡**：直接说明「只查索引字段（会话名 / 首条消息 / 项目路径），不含对话全文」并给出下一步入口
+- **测试**：`inbound` 改名/别名/大小写矩阵、`cards` 关键词随行携带回归、`/help` 里每条命令必须能被 parser 真的识别（防文档写了代码没实现），新增 `runtime-commands.test.ts` 7 条端到端（真 FeishuRuntime + 假 channel：新名走对分支、关键词真能搜到、命中 0 条给提示、旧名等价、旧卡片回调不死），合计 242 → **251**
+
+## [feishu 0.1.109] - 2026-12-09
+
+### Fixed（packages/feishu）—— daemon 不再需要手动启动
+
+- **会话启动自动拉起 daemon**：以前扩展只自动加载（进程内），daemon 是独立常驻进程，必须手动 `pi-feishu start`；重启机器/崩溃后用户发「菜单」没人应（实际发生过）。现在 `session_start` 会检查：有凭据 + 已绑 owner + daemon 没跑 → 自动拉起并提示。开关：`config.json` 的 `autoStartDaemon: false` 或 `FEISHU_NO_AUTOSTART=1`
+- **新增 `pi-feishu service install|status|uninstall`**：把 daemon 注册成系统服务（macOS launchd `RunAtLoad`+`KeepAlive`、Linux systemd `Restart=on-failure`），做到**开机自启 + 崩溃自动重启**（自动拉起只在 pi 开着时有效，服务才管重启后）
+- **测试**：新增 `autostart.test.ts`（4 条：已在跑/该起/没凭据/开关关闭）与 `service.test.ts`（3 条：plist 关键字段、systemd unit、未注册提示）（231 → 238）
+
+### Fixed（packages/feishu）—— 会话列表空白 / 名字露 id / 模型下拉为空
+
+- **`pathsFromConfigDir()` 算错目录（严重）**：configDir（`~/.pi/agent/feishu`）的 agentDir 被取了 `dirname(dirname(...))` → `~/.pi`，`sessionsDir` 落到 `~/.pi/sessions`（不存在）→ **索引 0 个会话、`/resume` 显示「0 个项目 · 0 个会话」**。改为取父目录；自定义目录用 `<父>/agent` 隔离，另加 `FEISHU_AGENT_DIR` 覆盖；补回归测试
+- **会话名不再露一串 id**：新增 `displayName()`（命名 > 首条消息摘要 > 有意义的文件名 > 「新会话（未命名）」）。pi 的会话文件名是 `<ISO>_<uuid>.jsonl`，此前菜单/列表直接显示文件名。菜单前会刷新索引，与 pi-web 侧栏的「生成标题」保持一致（同一个 `session_info`）
+- **模型卡下拉为空**：daemon 重启后活会话池为空，模型卡直接读池子 → 空列表 + 误报「当前没有绑定会话」。新增 `#ensureHost()`：绑定还在但池空时按绑定恢复会话，`#prompt` 与模型卡共用
+- **「菜单」直接带项目列表**：菜单不再是纯动作面板，底部补「项目（共 N 个）」前 5 行（整行点击进项目）——之前项目列表只挂在 `/resume` 上，与用户直觉不符
+- **中文命令别名**：`/项目`、`/会话列表`、`/恢复`、`/回放`、`/新建`、`/模型`、`/停止`、`/命名`、`/切换`、`/插话`、`/导出`、`/解除绑定`、`/帮助` 等，与卡片上的中文按钮对应；英文命令保留
+- **回放提示说人话**：未落盘时改为「这个会话还没有产生内容（pi 要等第一次对话后才写盘），先发一条消息再回放」
+- **新增 `/feishu reload`**：命令上下文里调 `ctx.reload()`，等价 `/reload`（shell 无法触发，`pi` 无 reload 子命令）
+- **卡片上的 `help` 动作修错**：之前错误地构建菜单卡，现返回命令清单
+- **测试**：`displayName`/别名矩阵/菜单+项目/`pathsFromConfigDir` 回归，合计 231 → **242**
 
 ## [feishu 0.1.108] - 2026-12-09
 

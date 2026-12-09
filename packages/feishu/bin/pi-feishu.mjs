@@ -89,6 +89,8 @@ async function main() {
       return runScript("register-app.mjs");
     case "grant-scopes":
       return runScript("grant-scopes.mjs");
+    case "service":
+      return runTs("src/setup/service-cli.ts", rest);
     default:
       console.log(`pi-feishu — 在飞书里驱动 Pi 的 daemon
 
@@ -104,6 +106,9 @@ async function main() {
   pi-feishu status           状态：凭据/配置/daemon 进程/绑定码剩余时间
   pi-feishu logs [-n 行数]   查看日志
   pi-feishu doctor           自检：凭据可连、配置合法、pi 包同版、tsx 可加载
+  pi-feishu service install  注册成系统服务（开机自启 + 崩溃自动重启）
+  pi-feishu service status   查看服务注册/运行状态
+  pi-feishu service uninstall 取消注册
   pi-feishu register-app     扫码创建飞书应用
   pi-feishu grant-scopes     为已建应用增量授权
 
@@ -339,6 +344,14 @@ async function doctor() {
     cwd: pkgRoot,
     env: process.env,
   });
+  const code = await new Promise((r) => child.on("exit", (c) => r(c ?? 1)));
+  process.exit(code);
+}
+
+/** 用 tsx 跑一个 TS 入口（bin 是裸 node，不能直接 import .ts） */
+async function runTs(relPath, args = []) {
+  const runner = (await tsRunner()) ?? { args: ["--import", "tsx"], kind: "tsx" };
+  const child = spawn(process.execPath, [...runner.args, join(pkgRoot, relPath), ...args], { stdio: "inherit", cwd: pkgRoot, env: process.env });
   const code = await new Promise((r) => child.on("exit", (c) => r(c ?? 1)));
   process.exit(code);
 }

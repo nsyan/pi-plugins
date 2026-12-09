@@ -33,6 +33,8 @@ export interface FeishuConfig {
   /** P0-A 对话框超时：confirm 超时按拒绝、select/input 超时按 undefined resolve */
   dialogTimeoutMs: number;
   bindCode: BindCodeConfig;
+  /** pi 会话启动时若发现 daemon 没跑，自动拉起（默认 true；设 false 或 FEISHU_NO_AUTOSTART=1 关闭） */
+  autoStartDaemon?: boolean;
 }
 
 export const DEFAULT_CONFIG: FeishuConfig = {

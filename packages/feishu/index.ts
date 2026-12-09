@@ -19,7 +19,8 @@ import { OwnershipRegistry, ownershipForHost, type OwnershipEntry } from "./src/
 import { defaultConfigDir } from "./src/core/credentials.js";
 import { runWizard, snapshot, statusLines, configDirOf } from "./src/setup/wizard.js";
 import { daemonState, describeDaemon, readStatusFile } from "./src/core/daemon-state.js";
-import { startDaemon, stopDaemon, tailLog } from "./src/setup/daemon-control.js";
+import { loadConfig } from "./src/core/config.js";
+import { ensureDaemonRunning, startDaemon, stopDaemon, tailLog } from "./src/setup/daemon-control.js";
 
 const FEISHU_DIR = defaultConfigDir();
 const OWNERSHIP_FILE = join(FEISHU_DIR, "ownership.json");
@@ -61,7 +62,7 @@ export default function piFeishuExtension(pi: ExtensionAPI): void {
    * 子命令给熟练用户留后门：status / start / stop / logs / release。
    */
   pi.registerCommand("feishu", {
-    description: "飞书桥接：绑定向导 / 状态 / 启停常驻服务 / 释放所有权",
+    description: "飞书桥接：绑定向导 / 状态 / 启停常驻服务 / reload / 释放所有权",
     handler: async (args: string, ctx: any) => {
       const sub = (args ?? "").trim().toLowerCase();
       const dir = configDirOf({});
@@ -80,6 +81,14 @@ export default function piFeishuExtension(pi: ExtensionAPI): void {
           const r = await stopDaemon(dir);
           ctx.ui.notify(r.message, "info");
         }
+        return;
+      }
+      if (sub === "reload") {
+        // reload() 只在「命令上下文」可用（pi 的 CLI 没有 reload 子命令，shell 触发不了）
+        const reload = (ctx as any)?.reload ?? (ctx as any)?.actions?.reload;
+        if (typeof reload !== "function") return void (ctx.ui.notify("当前宿主不支持在命令里重载，请手动 /reload", "warning"));
+        ctx.ui.notify("正在重载扩展（新装版本生效）…", "info");
+        await reload.call(ctx);
         return;
       }
       if (sub === "release") {
@@ -108,15 +117,29 @@ export default function piFeishuExtension(pi: ExtensionAPI): void {
     },
   });
 
-  // 常驻服务健康检查：会话启动时若已配置但 daemon 没跑，提一句（不自动拉起，避免抢终端）
+  // 常驻服务守护：会话启动时检查 daemon，没跑就自动拉起（默认行为，可用 config.autoStartDaemon=false
+  // 或 FEISHU_NO_AUTOSTART=1 关掉）。之前只在缺绑定时提示一句，用户每次都得手动 start，是设计缺陷。
+  let autoStartTried = false;
   pi.on("session_start", async (_event, ctx: any) => {
-    if (ctx?.mode !== "tui") return;
     try {
       const s = snapshot();
-      if (!s.hasCredentials || s.ownerOpenId) return;
-      const st = daemonState(FEISHU_DIR);
-      if (st.state !== "running") {
-        ctx.ui.notify("pi-feishu 还没完成绑定：运行 /feishu 走一遍向导。", "info");
+      if (!s.hasCredentials) return;
+
+      if (!s.ownerOpenId) {
+        // 还没绑定 owner：提示走向导（这里不该自动起服务）
+        if (ctx?.mode === "tui") ctx.ui.notify("pi-feishu 还没完成绑定：运行 /feishu 走一遍向导。", "info");
+        return;
+      }
+
+      const cfg = loadConfig(join(FEISHU_DIR, "config.json"));
+      if (!autoStartTried) {
+        autoStartTried = true;
+        const r = await ensureDaemonRunning({ configDir: FEISHU_DIR, autoStart: cfg.autoStartDaemon !== false });
+        if (r.action === "started") {
+          ctx.ui?.notify?.(`飞书服务未运行，已自动拉起（pid=${r.pid ?? "?"}）。停止用 /feishu stop。`, "info");
+        } else if (r.action === "failed") {
+          ctx.ui?.notify?.(`飞书服务自动拉起失败：${r.message ?? "未知原因"}（看 /feishu logs）`, "error");
+        }
       }
     } catch {}
   });

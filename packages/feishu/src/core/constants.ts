@@ -11,7 +11,7 @@
 export const CARD_PATCH_MIN_INTERVAL_MS = 200;
 
 /** 卡片消息上限 30KB（官方：卡片及富文本消息最大 30KB，230025）。正文按 28KB 截断，
- *  余量给 header、按钮行与 JSON 转义膨胀。截断后引导到 /browse 回放。 */
+ *  余量给 header、按钮行与 JSON 转义膨胀。截断后引导到 /replay 回放。 */
 export const STREAM_BODY_BUDGET_BYTES = 28 * 1024;
 
 /** 占用卡暂存未发送文本的存活时间（#12）：超时后「重发这条」改为提示重新发送。

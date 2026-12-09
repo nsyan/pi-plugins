@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { decodeSessionDir, groupByProject, listByCwd, parseSessionFile, scanSessions, searchIndex } from "../src/core/session-index";
+import { decodeSessionDir, displayName, groupByProject, listByCwd, parseSessionFile, scanSessions, searchIndex } from "../src/core/session-index";
 
 function writeSession(root: string, dir: string, file: string, lines: unknown[]): string {
   const d = join(root, dir);
@@ -142,4 +142,20 @@ test("scanSessions 带缓存：未变动的文件不重新解析，只补解析�
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("displayName：会话文件名（<时间戳>_<uuid>）不直接露给用户", () => {
+  const mk = (over: any) => ({ id: "s", path: "/p/x.jsonl", cwd: "/w", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, ...over });
+  // 命名优先
+  assert.equal(displayName(mk({ name: "发布脚本" }), "/p/x.jsonl"), "发布脚本");
+  // 其次首条消息（截断 30）
+  assert.equal(displayName(mk({ firstMessage: "帮我看下这个报错" }), "/p/x.jsonl"), "帮我看下这个报错");
+  assert.equal(displayName(mk({ firstMessage: "汉".repeat(40) }), "/p/x.jsonl").length, 31);
+  // 都没有：pi 的默认文件名 → 友好占位，而不是那串 id
+  assert.equal(displayName(mk({}), "/p/2026-12-08T00-25-37-802Z_01a2530a-ab09-7265-ada9-550dcdbf06a3.jsonl"), "新会话（未命名）");
+  assert.equal(displayName(mk({}), "/p/01a2530a-ab09-7265-ada9-550dcdbf06a3.jsonl"), "新会话（未命名）");
+  // 有意义的名字照用
+  assert.equal(displayName(mk({}), "/p/我的会话.jsonl"), "我的会话");
+  // 未绑定
+  assert.equal(displayName(undefined, undefined), "（未绑定）");
 });

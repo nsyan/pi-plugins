@@ -273,7 +273,7 @@ export const MENU_OVERFLOW: OverflowItem[] = [
   { text: "插话", value: "cmd:steer" },
   { text: "导出 HTML", value: "cmd:export" },
   { text: "停止生成", value: "cmd:stop" },
-  { text: "解除绑定", value: "cmd:forget" },
+  { text: "解除绑定", value: "cmd:unbind" },
 ];
 
 /**
@@ -287,10 +287,10 @@ export function buildHelpCard(): object {
       label: "会话",
       lines: [
         "`/new [路径]` 新建会话并绑定到这个单聊",
-        "`/resume` 会话列表（先选项目，再选会话）",
-        "`/resume all` 跨项目的最近会话",
-        "`/resume 关键词` 按名称 / 首条 / 项目路径搜索",
-        "`/switch 名称` 或 `/switch #序号` 切换绑定的会话",
+        "`/sessions` 会话列表（先选项目，再选会话）",
+        "`/sessions 关键词` 跨项目搜会话名 / 首条消息 / 项目路径（直接出命中列表）",
+        "`/sessions all` 跨项目的最近会话",
+        "`/switch 名称` 或 `/switch #序号` 切换到某个会话",
         "`/name 名称` 给当前会话命名",
       ],
     },
@@ -300,14 +300,14 @@ export function buildHelpCard(): object {
         "`/model` 切模型 / 思考强度",
         "`/stop` 停止当前生成",
         "`/steer 文本` 插话（本轮中途插入，不排队）",
-        "`/browse [chat|full|thinking]` 只读回放当前会话",
+        "`/replay [chat|full|thinking]` 只读回放当前会话",
         "`/export` 导出 HTML",
       ],
     },
     {
       label: "其它",
       lines: [
-        "`/forget` 解除绑定（不动会话文件）",
+        "`/unbind` 解除绑定（不动会话文件）",
         "`菜单` 或 `menu` 唤出按钮面板",
         "`帮助` 或 `/help` 这张命令清单",
       ],
@@ -317,28 +317,39 @@ export function buildHelpCard(): object {
   for (const s of sections) {
     elements.push(markdown(`**${s.label}**\n${s.lines.join("\n")}`));
   }
-  elements.push(noteText("直接发文字就是对话；斜杠开头的才当命令。"));
+  elements.push(noteText("直接发文字就是对话；斜杠开头的才当命令。旧名 /resume /browse /forget 仍可用。"));
   return cardShell({ title: "Pi 命令清单", subtitle: "斜杠命令与快捷词", elements });
 }
 
-export function buildMenuCard(state?: MenuState): object {
+export function buildMenuCard(state?: MenuState, projects?: { rows: ProjectRow[]; total: number }): object {
   const bound = state?.bound ?? false;
   const project = state?.project ?? "pi";
   const status = state?.streaming ? "处理中" : bound ? "已绑定" : "未绑定";
   const current = bound
     ? `**当前会话**：${esc(state?.sessionName ?? "（未命名）")}${state?.model ? ` · **模型**：\`${esc(state.model)}\`${state.thinkingLevel ? ` / \`${esc(state.thinkingLevel)}\`` : ""}` : ""}`
-    : "**当前会话**：未绑定 · `/new` 新建，`/resume` 恢复";
+    : "**当前会话**：未绑定 · `/new` 新建，`/sessions` 选会话";
   const buttons: Button[] = [
     { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary", icon: ICON.new },
-    { text: "会话列表", action: "cmd", args: { name: "resume" }, icon: ICON.list },
-    { text: "回放当前会话", action: "cmd", args: { name: "browse" }, icon: ICON.replay },
+    { text: "会话列表", action: "cmd", args: { name: "sessions" }, icon: ICON.list },
+    { text: "回放当前会话", action: "cmd", args: { name: "replay" }, icon: ICON.replay },
     { text: "模型 / 思考", action: "cmd", args: { name: "model" }, icon: ICON.model },
   ];
   return cardShell({
     title: "Pi 菜单",
     subtitle: `${project} · ${status}`,
     tags: bound ? [{ text: state?.streaming ? "处理中" : "在线", color: state?.streaming ? "yellow" : "green" }] : [{ text: "未绑定", color: "neutral" }],
-    elements: [markdown(current), ...buttonGrid(buttons, 2), overflowButton(MENU_OVERFLOW), noteText("命名 / 插话点击后直接回复内容即可。命令清单发「帮助」或 /help。")],
+    elements: [
+      markdown(current),
+      ...buttonGrid(buttons, 2),
+      overflowButton(MENU_OVERFLOW),
+      ...(projects?.rows.length
+        ? [
+            markdown(`**项目**（共 ${projects.total} 个）· 点一行进入该项目的会话列表`),
+            ...projects.rows.map((r) => projectRow(r)),
+          ]
+        : []),
+      noteText("命名 / 插话点击后直接回复内容即可。命令清单发「帮助」或 /help。"),
+    ],
   });
 }
 
@@ -375,8 +386,10 @@ export interface ProjectListCardInput {
   bindingName?: string;
 }
 
-/** 项目行：整行点击 = 进入该项目的会话列表；行内「进入」按钮同指一个动作 */
-function projectRow(row: ProjectRow): object {
+/** 项目行：整行点击 = 进入该项目的会话列表；行内「进入」按钮同指一个动作。
+ *  kw 必须随行带下去：否则 `/sessions 关键词` 点进项目后搜索就丢了（曾经就是这样丢的）。 */
+function projectRow(row: ProjectRow, kw?: string): object {
+  const carried: Record<string, string> = kw ? { kw } : {};
   return {
     tag: "interactive_container",
     has_border: true,
@@ -385,7 +398,7 @@ function projectRow(row: ProjectRow): object {
     corner_radius: "8px",
     padding: "8px 12px 8px 12px",
     margin: "0px 0px 8px 0px",
-    behaviors: [{ type: "callback", value: { a: "resume_project", cwd: row.value, n: cbNonce() } }],
+    behaviors: [{ type: "callback", value: { a: "sessions_project", cwd: row.value, ...carried, n: cbNonce() } }],
     elements: [
       {
         tag: "column_set",
@@ -395,7 +408,7 @@ function projectRow(row: ProjectRow): object {
           column(
             row.bound
               ? [noteText("绑定中")]
-              : [toButton({ text: "进入", action: "resume_project", args: { cwd: row.value }, type: "primary", icon: ICON.list }, "default")],
+              : [toButton({ text: "进入", action: "sessions_project", args: { cwd: row.value, ...carried }, type: "primary", icon: ICON.list }, "default")],
             { width: "auto" },
           ),
         ],
@@ -406,15 +419,15 @@ function projectRow(row: ProjectRow): object {
 
 export function buildProjectListCard(input: ProjectListCardInput): object {
   const elements: object[] = [];
-  if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」：先在项目里找，点进去看命中会话`));
-  elements.push(...input.rows.map(projectRow));
+  if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」：只列出命中的项目，点进去看命中会话`));
+  elements.push(...input.rows.map((r) => projectRow(r, input.keyword)));
 
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
-  if (input.page > 0) pageButtons.push({ text: "上一页", action: "resume_projects", args: { page: input.page - 1, kw } });
-  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "resume_projects", args: { page: input.page + 1, kw } });
+  if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_projects", args: { page: input.page - 1, kw } });
+  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_projects", args: { page: input.page + 1, kw } });
   elements.push(...buttonGrid(pageButtons, 2));
-  elements.push(noteText("整行点击 = 进入项目 · 关键词搜索用 /resume 关键词（先在项目里找）"));
+  elements.push(noteText("整行点击 = 进入项目 · 关键词搜索用 /sessions 关键词（跨项目直接出命中）"));
 
   return cardShell({
     title: "会话列表 · 选择项目",
@@ -456,7 +469,7 @@ function resumeRow(row: ResumeRow): object {
     padding: "8px 12px 8px 12px",
     margin: "0px 0px 8px 0px",
     // 整行 = 只读回放；行内「继续」按钮优先响应，不会被容器抢走
-    behaviors: [{ type: "callback", value: { a: "browse", sid: row.id, path: row.path, n: cbNonce() } }],
+    behaviors: [{ type: "callback", value: { a: "replay", sid: row.id, path: row.path, n: cbNonce() } }],
     elements: [
       {
         tag: "column_set",
@@ -481,9 +494,9 @@ export function buildResumeCard(input: ResumeCardInput): object {
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
   const cwd = input.projectValue;
-  if (input.page > 0) pageButtons.push({ text: "上一页", action: "resume_page", args: { page: input.page - 1, kw, cwd } });
-  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "resume_page", args: { page: input.page + 1, kw, cwd } });
-  pageButtons.push({ text: "返回项目", action: "resume_projects", args: { page: 0, kw: "" } });
+  if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_page", args: { page: input.page - 1, kw, cwd } });
+  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_page", args: { page: input.page + 1, kw, cwd } });
+  pageButtons.push({ text: "返回项目", action: "sessions_projects", args: { page: 0, kw: "" } });
   elements.push(...buttonGrid(pageButtons, 2));
   elements.push(noteText("整行点击 = 只读回放 · 「继续」= 接着这个会话聊 · 「返回项目」回上一级"));
 
@@ -531,7 +544,7 @@ export function buildModelCard(input: ModelCardInput): object {
   const currentModelValue = input.currentModel ? `m:${input.currentModel}` : undefined;
   const currentLevelValue = input.currentLevel ? `l:${input.currentLevel}` : undefined;
   const elements: object[] = [noteText("模型"), selectOf(modelItems, currentModelValue, "model_pick"), noteText("思考强度"), selectOf(levelItems, currentLevelValue, "thinking_pick")];
-  if (!input.bound) elements.push(noteText("当前没有绑定会话：先 /new 新建，或 /resume 从会话列表选一个。"));
+  if (!input.bound) elements.push(noteText("当前没有绑定会话：先 /new 新建，或 /sessions 从会话列表选一个。"));
   elements.push(noteText("选择即生效：写入会话原生条目，回放显示横幅。"));
   return cardShell({
     title: "模型 / 思考",
@@ -584,13 +597,13 @@ export function buildCompletedCard(input: {
   if (input.toolLines?.length) elements.push(markdown(input.toolLines.map((l) => `- ${esc(l)}`).join("\n"), { size: "notation" }));
   elements.push(markdown(input.markdown));
   if (input.truncated) {
-    elements.push(toButton({ text: "内容较长，已截断 · 查看完整回复", action: "browse", args: { view: "full", last: 1, sid: input.sessionId }, type: "primary" }));
+    elements.push(toButton({ text: "内容较长，已截断 · 查看完整回复", action: "replay", args: { view: "full", last: 1, sid: input.sessionId }, type: "primary" }));
   }
   elements.push(
     ...buttonGrid(
       [
         { text: "继续", action: "text", args: { text: "继续" }, type: "primary" },
-        { text: "回放", action: "browse", args: { view: "full", last: 1, sid: input.sessionId } },
+        { text: "回放", action: "replay", args: { view: "full", last: 1, sid: input.sessionId } },
         { text: "从这里重试", action: "fork_last", args: { sid: input.sessionId } },
       ],
       3,
@@ -610,7 +623,7 @@ export function buildCompletedCard(input: {
 export const COMPLETED_OVERFLOW: OverflowItem[] = [
   { text: "导出 HTML", value: "cmd:export" },
   { text: "命名会话", value: "cmd:name" },
-  { text: "解除绑定", value: "cmd:forget" },
+  { text: "解除绑定", value: "cmd:unbind" },
 ];
 
 // ---------------- ⑤ 确认卡 / 对话框 ----------------
@@ -700,7 +713,7 @@ export function buildBusyCard(input: { reason: string; owner?: string; preview?:
   const elements: object[] = [];
   if (input.preview) elements.push(markdown(`「${esc(input.preview)}」 <font color='grey'>— 这条消息没有发送</font>`));
   else elements.push(markdown(esc(input.reason)));
-  const buttons: Button[] = [{ text: "只读查看该会话", action: "browse", icon: ICON.view }];
+  const buttons: Button[] = [{ text: "只读查看该会话", action: "replay", icon: ICON.view }];
   if (input.resendAction) buttons.push({ text: "重发这条", action: input.resendAction, type: "primary", icon: ICON.retry });
   elements.push(...buttonGrid(buttons, 2));
   elements.push(noteText("终端 /exit 后释放占用；下一条消息会自动接管（不排队）。暂存文本 30 分钟内有效。"));

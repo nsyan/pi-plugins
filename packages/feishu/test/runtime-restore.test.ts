@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEFAULT_CONFIG, saveConfig } from "../src/core/config";
-import { FeishuRuntime } from "../src/runtime";
+import { FeishuRuntime, pathsFromConfigDir } from "../src/runtime";
 
 /**
  * daemon 重启后的绑定恢复链路：绑定行在磁盘、host 池为空 →
@@ -86,5 +86,25 @@ test("重启后 stale 绑定退化为新会话：不再指向被删文件", asyn
     assert.notEqual(hosted.sessionPath, staleSessionPath, "新会话不再指向被删文件");
   } finally {
     await cleanup();
+  }
+});
+
+test("pathsFromConfigDir：agentDir 是 configDir 的父目录（回归：曾算成 ~/.pi 导致索引 0 个会话）", () => {
+  const prev = process.env.FEISHU_AGENT_DIR;
+  delete process.env.FEISHU_AGENT_DIR;
+  try {
+    const p = pathsFromConfigDir("/Users/x/.pi/agent/feishu");
+    assert.equal(p.agentDir, "/Users/x/.pi/agent");
+    assert.equal(p.sessionsDir, "/Users/x/.pi/agent/sessions");
+    // 自定义目录：<父>/agent，避免把 sessions 指到 /
+    const q = pathsFromConfigDir("/tmp/feishu-test");
+    assert.equal(q.agentDir, "/tmp/agent");
+    assert.equal(q.sessionsDir, "/tmp/agent/sessions");
+    // 显式覆盖
+    process.env.FEISHU_AGENT_DIR = "/custom/agent";
+    assert.equal(pathsFromConfigDir("/tmp/feishu-test").agentDir, "/custom/agent");
+  } finally {
+    if (prev === undefined) delete process.env.FEISHU_AGENT_DIR;
+    else process.env.FEISHU_AGENT_DIR = prev;
   }
 });

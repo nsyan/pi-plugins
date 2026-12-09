@@ -34,8 +34,8 @@ try {
 /** 一级菜单（最多 5 项）：name 即点击后发送的文本 */
 const ITEMS = [
   { name: "/new", i18n_name: { zh_cn: "/new", en_us: "/new" }, icon: { ud_icon: { token: "add_outlined", color: "blue" } }, tag: "new" },
-  { name: "/resume", i18n_name: { zh_cn: "/resume", en_us: "/resume" }, icon: { ud_icon: { token: "list_outlined", color: "blue" } }, tag: "resume" },
-  { name: "/browse", i18n_name: { zh_cn: "/browse", en_us: "/browse" }, icon: { ud_icon: { token: "history_outlined", color: "blue" } }, tag: "browse" },
+  { name: "/sessions", i18n_name: { zh_cn: "/sessions", en_us: "/sessions" }, icon: { ud_icon: { token: "list_outlined", color: "blue" } }, tag: "sessions" },
+  { name: "/replay", i18n_name: { zh_cn: "/replay", en_us: "/replay" }, icon: { ud_icon: { token: "history_outlined", color: "blue" } }, tag: "replay" },
   { name: "/model", i18n_name: { zh_cn: "/model", en_us: "/model" }, icon: { ud_icon: { token: "setting_outlined", color: "blue" } }, tag: "model" },
   { name: "/stop", i18n_name: { zh_cn: "/stop", en_us: "/stop" }, icon: { ud_icon: { token: "stop_outlined", color: "red" } }, tag: "stop" },
 ].map((item) => ({ ...item, behaviors: [{ type: "send_message", is_primary: true }] }));
