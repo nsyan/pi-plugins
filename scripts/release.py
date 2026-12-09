@@ -465,7 +465,7 @@ def http_json(url: str, timeout: float = 12.0) -> dict | None:
 
 
 def publish(pkg_dir: str, name: str, version: str, otp: str | None, dry: bool) -> None:
-    P.phase(55, f"npm publish {name}@{version}")
+    P.phase(55, f"上传到 npm：{name}@{version}")
     # 脚本上面已经跑过 tsc + 单测（带进度），publish 再触发 prepublishOnly 等于重复跑一遍；
     # 手动发布时 package.json 里的 prepublishOnly 仍然生效，这道闸没丢。
     cmd = ["npm", "publish", "--registry", REGISTRY, "--ignore-scripts"]
@@ -541,7 +541,7 @@ def publish(pkg_dir: str, name: str, version: str, otp: str | None, dry: bool) -
     if already and code != 0:
         P.warn("该版本在 registry 已存在 → 按幂等处理，继续校验")
     else:
-        P.ok(f"registry 已受理（202 Accepted），用时 {elapsed()}")
+        P.ok(f"npm 已接收（202），用时 {elapsed()}，开始等待正式生效")
     P.at(78)
 
 
@@ -551,7 +551,7 @@ def wait_registry(name: str, version: str, timeout: int, dry: bool, quiet: bool 
     if dry:
         return {"origin": True, "public": True}
     if not quiet:
-        P.phase(80, "等 registry 生效（轮询探测，不盲等）")
+        P.phase(80, "等待 npm 源生效（轮询检查）")
     encoded = name.replace("/", "%2F")
     origin_url, public_url = f"{REGISTRY}/{encoded}?write=true", f"{REGISTRY}/{encoded}"
     deadline = time.time() + timeout
@@ -564,24 +564,24 @@ def wait_registry(name: str, version: str, timeout: int, dry: bool, quiet: bool 
             if data and (data.get("dist-tags", {}).get("latest") == version or version in data.get("versions", {})):
                 origin_ok = True
                 if not quiet:
-                    P.ok(f"源站已生效 latest={version}（第 {polls} 次探测）")
+                    P.ok(f"npm 主站已更新到 {version}（第 {polls} 次检查）")
         if not public_ok:
             data = http_json(public_url)
             if data and version in data.get("versions", {}):
                 public_ok = True
                 if not quiet:
-                    P.ok(f"公开路径已可见，CDN 已刷新（第 {polls} 次探测）")
+                    P.ok(f"公共下载地址已可用（第 {polls} 次检查）")
         if not quiet:
             P.at(80 + min(13, polls))
             if polls % 5 == 0:
-                P.info(f"[{elapsed()}] 第 {polls} 次探测：源站={'✓' if origin_ok else '…'} 公开={'✓' if public_ok else '…（等 CDN）'}")
+                P.info(f"[{elapsed()}] 第 {polls} 次检查：主站={'✓' if origin_ok else '…'} 下载站={'✓' if public_ok else '…（等 CDN）'}")
         if origin_ok and public_ok:
             return {"origin": True, "public": True}
         time.sleep(2)
     if not origin_ok and not quiet:
-        die(f"超时 {timeout}s：源站仍看不到 {version}（发布可能被 registry 处理环节丢弃，稍后重跑本脚本）")
+        die(f"超时 {timeout}s：npm 主站仍看不到 {version}（发布可能被丢在队列里，稍后重跑本脚本即可）")
     if not quiet and origin_ok and not public_ok:
-        P.warn("源站已生效但公开路径仍在 CDN 缓存里：pi install 指定精确版本时可能要多等几分钟")
+        P.warn("主站已生效但公共下载地址还在 CDN 缓存里：立刻 pi install 可能要多等几分钟")
         P.at(94)
     return {"origin": origin_ok, "public": public_ok}
 
@@ -783,7 +783,7 @@ def wait_targets_parallel(targets: list[Target], args, partial: bool = False) ->
     todo = [t for t in targets if t.published]
     if not todo:
         return
-    P.phase(80, f"等 registry 生效（{len(todo)} 个包并行轮询）")
+    P.phase(80, f"等待 npm 源生效（{len(todo)} 个包并行检查）")
     results: dict[str, dict] = {}
     done = [0]
     lock = threading.Lock()
@@ -795,7 +795,7 @@ def wait_targets_parallel(targets: list[Target], args, partial: bool = False) ->
             done[0] += 1
             P.at(80 + 13 * done[0] / len(todo))
             mark = "✓" if res.get("origin") and res.get("public") else ("!" if res.get("origin") else "✗")
-            detail = "" if mark == "✓" else ("源站 ✓ / 公开仍在 CDN" if mark == "!" else "源站都看不到")
+            detail = "" if mark == "✓" else ("主站 ✓ / 下载站仍在 CDN" if mark == "!" else "主站都看不到")
             P.line(f"{mark} {t.pkg} {t.new} {detail}".rstrip(), indent=1,
                    color=C_GREEN if mark == "✓" else C_YELLOW)
 
@@ -807,9 +807,9 @@ def wait_targets_parallel(targets: list[Target], args, partial: bool = False) ->
     P.at(94)
     missing = [t.pkg for t in todo if not results.get(t.pkg, {}).get("origin")]
     if missing and not partial:
-        die(f"这些包的源站仍看不到：{'、'.join(missing)}（发布可能被 registry 丢弃，稍后重跑）")
+        die(f"这些包在 npm 主站仍看不到：{'、'.join(missing)}（发布可能被丢在队列里，稍后重跑即可）")
     if missing:
-        P.warn(f"这些包的源站仍看不到：{'、'.join(missing)}")
+        P.warn(f"这些包在 npm 主站仍看不到：{'、'.join(missing)}")
 
 
 def install_targets(targets: list[Target], args) -> None:

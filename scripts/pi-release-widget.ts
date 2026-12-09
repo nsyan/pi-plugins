@@ -177,9 +177,12 @@ const PHASE_CN: [RegExp, string][] = [
   [/^同步/, "改写版本与文档"],
   [/^类型/, "类型检查"],
   [/^单测/, "运行单测"],
+  [/^上传到 npm/, "上传到 npm"],
   [/^npm publish/, "上传到 npm"],
   [/^等 registry/, "等待 npm 生效"],
   [/^等待 registry/, "等待 npm 生效"],
+  [/^等 npm/, "等待 npm 生效"],
+  [/^等待 npm/, "等待 npm 生效"],
   [/^更新本机/, "更新本机插件"],
   [/^清理/, "清理旧文件"],
   [/^完成/, "收尾"],
@@ -225,12 +228,25 @@ export function foldPhases(events: Event[]): Phase[] {
 }
 
 /** 一句话说清「现在在干什么」 */
+/** 兜底：把偶尔残留的英文技术词换成中文，面板上不出现裸单词 */
+function cn(text: string): string {
+  return (text ?? "")
+    .replace(/\bregistry\b/gi, "npm 源")
+    .replace(/\bAccepted\b/gi, "已接收")
+    .replace(/\bCDN\b/g, "下载站")
+    .replace(/\blatest\b/gi, "最新");
+}
+
 function currentText(last: Event, phases: Phase[]): string {
   const cur = phases[phases.length - 1];
   if (!cur) return "准备中";
   const pkg = last.pkg ? `${last.pkg} · ` : "";
-  const detail = (last.msg ?? "").replace(/^[▸✓!✗…]\s*/, "").replace(/^([a-z]+):\s*/i, "").trim();
-  const tail = detail && detail !== cur.label ? ` — ${trunc(detail, 46)}` : "";
+  const detail = cn((last.msg ?? "").replace(/^[▸✓!✗…]\s*/, "").replace(/^([a-z]+):\s*/i, "")).trim();
+  // 明细就是阶段名本身（aria 复读）时不要再拼一次
+  const nameCn = cn(cur.name);
+  const sameAsPhase =
+    detail === nameCn || detail === cur.label || detail.startsWith(cur.label) || nameCn.includes(detail) || cur.label.includes(detail);
+  const tail = detail && !sameAsPhase ? ` — ${trunc(detail, 46)}` : "";
   return `${pkg}${cur.label}${tail}`;
 }
 
@@ -310,7 +326,7 @@ export function renderWidget(events: Event[], title: string, barWidth = 22, rot 
   const multi = new Set(events.map((e) => e.pkg).filter(Boolean)).size > 1;
   const line3 = multi
     ? rotateLine(events, rot)
-    : trunc(phases.slice(-4).map((p) => `${icon(p.level)}${p.label}`).join("  "), 110);
+    : trunc(phases.slice(-4).map((p) => `${icon(p.level)}${cn(p.label)}`).join("  "), 110);
   return [line1, line2, line3];
 }
 
