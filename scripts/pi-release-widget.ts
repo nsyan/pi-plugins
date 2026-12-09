@@ -234,7 +234,9 @@ function cn(text: string): string {
     .replace(/\bregistry\b/gi, "npm 源")
     .replace(/\bAccepted\b/gi, "已接收")
     .replace(/\bCDN\b/g, "下载站")
-    .replace(/\blatest\b/gi, "最新");
+    .replace(/\blatest\b/gi, "最新")
+    .replace(/\s{2,}/g, " ")          // 「等 下载站」这种替换后的多余空格收一下
+    .trim();
 }
 
 function currentText(last: Event, phases: Phase[]): string {

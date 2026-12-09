@@ -574,7 +574,7 @@ def wait_registry(name: str, version: str, timeout: int, dry: bool, quiet: bool 
         if not quiet:
             P.at(80 + min(13, polls))
             if polls % 5 == 0:
-                P.info(f"[{elapsed()}] 第 {polls} 次检查：主站={'✓' if origin_ok else '…'} 下载站={'✓' if public_ok else '…（等 CDN）'}")
+                P.info(f"[{elapsed()}] 第 {polls} 次检查：主站={'✓' if origin_ok else '…'} 下载站={'✓' if public_ok else '…（等下载站刷新）'}")
         if origin_ok and public_ok:
             return {"origin": True, "public": True}
         time.sleep(2)
