@@ -95,7 +95,7 @@ def render(events: list[dict], title: str, width: int = 76) -> str:
             # 但 warn/fail 与探测进度要覆盖，卡片要能反映当前状态
             keep = phases[-1]["detail"] and phases[-1]["level"] == "ok" and e.get("level") == "ok" and "探测" not in msg
             if not keep:
-                phases[-1].update(level=e.get("level", "info"), detail=msg.lstrip("✓!✗… ").strip())
+                phases[-1].update(level=e.get("level", "info"), detail=msg.lstrip("✓!✗… ").strip(), pkgPct=e.get("pkgPct", e.get("pct")))
 
     bar_len = max(10, inner - 12)          # 留出「完成/发布中」和空格
     filled = int(bar_len * min(100, pct) / 100)
@@ -124,7 +124,8 @@ def render(events: list[dict], title: str, width: int = 76) -> str:
         if multi and ph.get("pkg"):
             name = f"{ph['pkg']}:{name}"
         detail = ph["detail"] or short_name(ph["name"])
-        out.append(line(f"{icon} {ph['pct']:3d}%  {pad(name, 20)} {truncate(detail, inner - 28)}"))
+        pkg_pct = ph.get("pkgPct", ph["pct"])
+        out.append(line(f"{icon} {pkg_pct:3d}%  {pad(name, 20)} {truncate(detail, inner - 28)}"))
     out.append(bottom)
     return "\n".join(out)
 

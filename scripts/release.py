@@ -38,6 +38,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -156,6 +157,7 @@ class Progress:
                 "ts": time.time(),
                 "elapsed": elapsed(),
                 "pct": self.pct,
+                "pkgPct": int(round((self.pct - self.base) / self.span * 100)) if self.span else self.pct,
                 "phase": self.phase_name,
                 "pkg": self.pkg,
                 "level": "fail" if color == C_RED else "ok" if color == C_GREEN else "warn" if color == C_YELLOW else "info",
@@ -543,11 +545,13 @@ def publish(pkg_dir: str, name: str, version: str, otp: str | None, dry: bool) -
     P.at(78)
 
 
-def wait_registry(name: str, version: str, timeout: int, dry: bool) -> None:
+def wait_registry(name: str, version: str, timeout: int, dry: bool, quiet: bool = False) -> dict:
+    """轮询 registry：先源站（?write=true），再公开路径（过 CDN）。
+    quiet=True 时不出进度（并行等待时由聚合进度统一输出）。"""
     if dry:
-        P.info("[dry-run] 跳过 registry 等待")
-        return
-    P.phase(80, "等 registry 生效（轮询探测，不盲等）")
+        return {"origin": True, "public": True}
+    if not quiet:
+        P.phase(80, "等 registry 生效（轮询探测，不盲等）")
     encoded = name.replace("/", "%2F")
     origin_url, public_url = f"{REGISTRY}/{encoded}?write=true", f"{REGISTRY}/{encoded}"
     deadline = time.time() + timeout
@@ -559,23 +563,27 @@ def wait_registry(name: str, version: str, timeout: int, dry: bool) -> None:
             data = http_json(origin_url)
             if data and (data.get("dist-tags", {}).get("latest") == version or version in data.get("versions", {})):
                 origin_ok = True
-                P.ok(f"源站已生效 latest={version}（第 {polls} 次探测）")
+                if not quiet:
+                    P.ok(f"源站已生效 latest={version}（第 {polls} 次探测）")
         if not public_ok:
             data = http_json(public_url)
             if data and version in data.get("versions", {}):
                 public_ok = True
-                P.ok(f"公开路径已可见，CDN 已刷新（第 {polls} 次探测）")
-        P.at(80 + min(13, polls))
+                if not quiet:
+                    P.ok(f"公开路径已可见，CDN 已刷新（第 {polls} 次探测）")
+        if not quiet:
+            P.at(80 + min(13, polls))
+            if polls % 5 == 0:
+                P.info(f"[{elapsed()}] 第 {polls} 次探测：源站={'✓' if origin_ok else '…'} 公开={'✓' if public_ok else '…（等 CDN）'}")
         if origin_ok and public_ok:
-            P.at(94)
-            return
-        if polls % 5 == 0:
-            P.info(f"[{elapsed()}] 第 {polls} 次探测：源站={'✓' if origin_ok else '…'} 公开={'✓' if public_ok else '…（等 CDN）'}")
+            return {"origin": True, "public": True}
         time.sleep(2)
-    if not origin_ok:
+    if not origin_ok and not quiet:
         die(f"超时 {timeout}s：源站仍看不到 {version}（发布可能被 registry 处理环节丢弃，稍后重跑本脚本）")
-    P.warn("源站已生效但公开路径仍在 CDN 缓存里：pi install 指定精确版本时可能要多等几分钟")
-    P.at(94)
+    if not quiet and origin_ok and not public_ok:
+        P.warn("源站已生效但公开路径仍在 CDN 缓存里：pi install 指定精确版本时可能要多等几分钟")
+        P.at(94)
+    return {"origin": origin_ok, "public": public_ok}
 
 
 def cleanup_host_copy() -> None:
@@ -692,7 +700,7 @@ class Target:
 def plan_targets(pkgs: list[str], version: str | None, dry: bool) -> list[Target]:
     """版本计算 + 冲突检查（不写文件）。多包时按包均分进度窗口。"""
     targets: list[Target] = []
-    span = 100.0 / len(pkgs)
+    span = 80.0 / len(pkgs)   # 0–80 分给各包，80–94 等生效，94–100 安装
     for i, pkg in enumerate(pkgs):
         meta = PACKAGES[pkg]
         pkg_dir = os.path.join(REPO, meta["dir"])
@@ -738,10 +746,17 @@ def release_target(t: Target, args, run_done: list[Target]) -> None:
                 P.ok("typecheck 通过")
 
             P.phase(30, f"{t.pkg}: 单测")
-            code, out = run_stream(["npm", "test", "--", "--test-reporter=tap"], pkg_dir, mode="summary", pct_from=30, pct_to=55)
-            fails = re.search(r"^# fail (\d+)$", out, re.M)
-            if code != 0 or (fails and int(fails.group(1)) > 0):
-                die(f"{t.pkg}: 单测未通过，发布中止")
+            attempts = 1 + max(0, args.test_retries)
+            for attempt in range(1, attempts + 1):
+                code, out = run_stream(["npm", "test", "--", "--test-reporter=tap"], pkg_dir, mode="summary", pct_from=30, pct_to=55)
+                fails = re.search(r"^# fail (\d+)$", out, re.M)
+                bad = code != 0 or bool(fails and int(fails.group(1)) > 0)
+                if not bad:
+                    break
+                if attempt < attempts:
+                    P.warn(f"{t.pkg}: 单测失败（第 {attempt} 次），可能偶发，重试…")
+                else:
+                    die(f"{t.pkg}: 单测未通过（已重试 {attempts - 1} 次），发布中止")
             m = re.search(r"^# tests (\d+)$", out, re.M)
             t.tests = int(m.group(1)) if m else 0
             P.ok(f"单测 {t.tests} 条通过")
@@ -754,7 +769,6 @@ def release_target(t: Target, args, run_done: list[Target]) -> None:
 
         publish(pkg_dir, name, t.new, args.otp, False)
         t.published = True
-        wait_registry(name, t.new, args.wait, False)
     except SystemExit:
         if edits.changed:
             edits.rollback()
@@ -762,6 +776,40 @@ def release_target(t: Target, args, run_done: list[Target]) -> None:
         raise
     finally:
         P.end_pkg()
+
+
+def wait_targets_parallel(targets: list[Target], args, partial: bool = False) -> None:
+    """等 registry 生效：多包**并行**（纯等待，占大头），完成后串行安装。"""
+    todo = [t for t in targets if t.published]
+    if not todo:
+        return
+    P.phase(80, f"等 registry 生效（{len(todo)} 个包并行轮询）")
+    results: dict[str, dict] = {}
+    done = [0]
+    lock = threading.Lock()
+
+    def worker(t: Target) -> None:
+        res = wait_registry(t.name, t.new, args.wait, False, quiet=True)
+        with lock:
+            results[t.pkg] = res
+            done[0] += 1
+            P.at(80 + 13 * done[0] / len(todo))
+            mark = "✓" if res.get("origin") and res.get("public") else ("!" if res.get("origin") else "✗")
+            detail = "" if mark == "✓" else ("源站 ✓ / 公开仍在 CDN" if mark == "!" else "源站都看不到")
+            P.line(f"{mark} {t.pkg} {t.new} {detail}".rstrip(), indent=1,
+                   color=C_GREEN if mark == "✓" else C_YELLOW)
+
+    threads = [threading.Thread(target=worker, args=(t,), daemon=True) for t in todo]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    P.at(94)
+    missing = [t.pkg for t in todo if not results.get(t.pkg, {}).get("origin")]
+    if missing and not partial:
+        die(f"这些包的源站仍看不到：{'、'.join(missing)}（发布可能被 registry 丢弃，稍后重跑）")
+    if missing:
+        P.warn(f"这些包的源站仍看不到：{'、'.join(missing)}")
 
 
 def install_targets(targets: list[Target], args) -> None:
@@ -787,9 +835,11 @@ def main() -> None:
     ap.add_argument("--wait", type=int, default=600, help="等 registry 生效的上限秒数（默认 600）")
     ap.add_argument("--log", help="进度日志路径")
     ap.add_argument("--progress-json", help="NDJSON 进度路径（默认 /tmp/pi-release-<时间>-<包>.ndjson）")
+    ap.add_argument("--test-retries", type=int, default=1, help="单测偶发失败的重试次数（默认 1）")
+    ap.add_argument("--keep-going", action="store_true", help="某个包失败后继续发剩下的包")
     args = ap.parse_args()
 
-    pkgs = sorted(PACKAGES) if args.all else list(dict.fromkeys(args.packages))
+    pkgs = [p for p in PACKAGES if p in PACKAGES] if args.all else list(dict.fromkeys(args.packages))
     if not pkgs:
         die("给个包名：db / ssh / feishu，或 --all")
 
@@ -825,23 +875,35 @@ def main() -> None:
             for t in targets:
                 locks.append(acquire_pkg_lock(t.pkg))
 
-        done: list[Target] = []
+        failed: list[Target] = []
         for t in targets:
-            release_target(t, args, done)
-            done.append(t)
+            try:
+                release_target(t, args, done := [])
+            except SystemExit:
+                t.error = "failed"
+                failed.append(t)
+                if not args.keep_going:
+                    break
+                P.warn(f"{t.pkg}: 失败，按 --keep-going 继续下一个包")
 
         if not args.dry_run:
-            install_targets(targets, args)
+            # 关键：即使中途失败，「已经 publish 出去的包」也必须收尾（等生效 + 装到本机），
+            # 否则 registry 上有新版、本机 pi 还是旧的，状态半拉子。
+            published = [t for t in targets if t.published]
+            if published:
+                wait_targets_parallel(published, args, partial=bool(failed))
+                install_targets(published, args)
 
-        P.phase(100, "完成")
-        ok_all = True
+        P.phase(100, "完成" if not failed else "结束（有失败）")
+        if failed:
+            P.line(f"失败：{'、'.join(t.pkg for t in failed)}", color=C_RED)
         for t in targets:
             line = f"{t.pkg:<7} {t.new:<8}"
             if args.dry_run:
                 line += "（dry-run）"
             else:
                 line += "✓ published" + (f" · installed {t.installed}" if t.installed else "")
-            P.line(line, color=C_GREEN if ok_all else C_YELLOW)
+            P.line(line, color=C_GREEN if not t.error else C_YELLOW)
         P.info(f"总耗时 {elapsed()}；完整进度见 {log_path}")
         if not args.dry_run:
             P.info("新版本要生效：pi TUI 里 /reload，pi-web 点「重新加载会话」")

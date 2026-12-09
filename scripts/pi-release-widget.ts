@@ -51,6 +51,8 @@ interface Event {
   session?: string;
   /** 多包发布时的包名（db/ssh/feishu） */
   pkg?: string;
+  /** 该包自己的进度（0–100），与总进度区分 */
+  pkgPct?: number;
 }
 
 export interface ProgressFile {
@@ -168,26 +170,25 @@ function trunc(s: string, width: number): string {
   return out + "…";
 }
 
-/** 阶段名归一化成短标签：`更新本机 pi 插件 → @nsyan/feishu@0.1.100` → `pi 插件` */
+/** 阶段名 → 中文短标签（面板上不再出现 registry / publish 这种裸单词） */
+const PHASE_CN: [RegExp, string][] = [
+  [/^发布/, "准备"],
+  [/^版本/, "计算版本"],
+  [/^同步/, "改写版本与文档"],
+  [/^类型/, "类型检查"],
+  [/^单测/, "运行单测"],
+  [/^npm publish/, "上传到 npm"],
+  [/^等 registry/, "等待 npm 生效"],
+  [/^等待 registry/, "等待 npm 生效"],
+  [/^更新本机/, "更新本机插件"],
+  [/^清理/, "清理旧文件"],
+  [/^完成/, "收尾"],
+];
+
 function shortPhase(name: string): string {
-  const n = name
-    .replace(/^([a-z]+):\s*/i, "")           // 去掉多包写法里的 "feishu: " 前缀
-    .replace(/（.*?）$/, "")
-    .replace(/@nsyan\/[\w-]+@?[\d.]*/g, "")
-    .trim();
-  const map: [RegExp, string][] = [
-    [/^发布/, "发布"],
-    [/^版本/, "版本"],
-    [/^同步/, "文件"],
-    [/^类型/, "类型"],
-    [/^单测/, "单测"],
-    [/^npm publish/, "publish"],
-    [/^等 registry/, "registry"],
-    [/^更新本机/, "pi"],
-    [/^完成/, "完成"],
-  ];
-  for (const [re, label] of map) if (re.test(n)) return label;
-  return trunc(n.split(/\s|→/)[0], 8);
+  const bare = (name ?? "").replace(/^([a-z]+):\s*/i, "").replace(/（.*?）$/, "").replace(/@nsyan\/[\w-]+@?[\d.]*/g, "").trim();
+  for (const [re, label] of PHASE_CN) if (re.test(bare)) return label;
+  return trunc(bare.split(/\s|→/)[0], 10);
 }
 
 interface Phase {
@@ -199,7 +200,7 @@ interface Phase {
   pkg?: string;
 }
 
-/** 把事件流折叠成「阶段 → 状态 + 明细」（同一阶段取最后一条关键明细） */
+/** 把事件流折叠成「阶段 → 状态 + 明细」（同一阶段首个 ok 明细优先，warn/fail 覆盖） */
 export function foldPhases(events: Event[]): Phase[] {
   const phases: Phase[] = [];
   for (const e of events) {
@@ -215,18 +216,68 @@ export function foldPhases(events: Event[]): Phase[] {
     else if (e.level === "warn" && cur.level !== "fail") cur.level = "warn";
     else if (e.level === "ok" && cur.level === "pending") cur.level = "ok";
     if (e.level === "ok" || e.level === "warn" || e.level === "fail") {
-      const detail = msg.replace(/^[✓!✗…]\s*/, "").trim();
-      const keep = cur.detail && e.level === "ok"; // 首个 ok 明细优先
+      const detail = msg.replace(/^[✓!✗…]\s*/, "").replace(/^([a-z]+):\s*/i, "").trim();
+      const keep = cur.detail && e.level === "ok";
       if (!keep && detail) cur.detail = detail;
     }
   }
   return phases;
 }
 
-function statusOf(events: Event[]): string {
-  const failed = events.some((e) => e.level === "fail");
-  if (failed) return "失败";
-  return events[events.length - 1]?.pct >= 100 ? "完成" : "发布中";
+/** 一句话说清「现在在干什么」 */
+function currentText(last: Event, phases: Phase[]): string {
+  const cur = phases[phases.length - 1];
+  if (!cur) return "准备中";
+  const pkg = last.pkg ? `${last.pkg} · ` : "";
+  const detail = (last.msg ?? "").replace(/^[▸✓!✗…]\s*/, "").replace(/^([a-z]+):\s*/i, "").trim();
+  const tail = detail && detail !== cur.label ? ` — ${trunc(detail, 46)}` : "";
+  return `${pkg}${cur.label}${tail}`;
+}
+
+/** 多包进度：已完成 / 进行中 */
+function pkgDone(evs: Event[]): boolean {
+  return evs.some((e) => (e.msg ?? "").includes("已安装") || (e.msg ?? "").includes("published")) || (evs[evs.length - 1]?.pkgPct ?? 0) >= 100;
+}
+
+/** 轮播：每次只显示一个包的单独进度（`rot` 每 3 秒 +1） */
+function rotateLine(events: Event[], rot: number): string {
+  const pkgs = [...new Set(events.map((e) => e.pkg).filter(Boolean))] as string[];
+  if (pkgs.length === 0) return "";
+  if (pkgs.length === 1) {
+    const evs = events.filter((e) => e.pkg === pkgs[0]);
+    const pct = evs[evs.length - 1]?.pkgPct ?? evs[evs.length - 1]?.pct ?? 0;
+    return `当前：${pkgs[0]} ${pct}%`;
+  }
+  const allDone = pkgs.every((p) => pkgDone(events.filter((e) => e.pkg === p)));
+  if (allDone) {
+    return trunc(`全部完成：${pkgs.map((p) => `${p} 100%`).join("、")}`, 110);
+  }
+  const idx = ((rot % pkgs.length) + pkgs.length) % pkgs.length;
+  const pkg = pkgs[idx];
+  const evs = events.filter((e) => e.pkg === pkg);
+  const last = evs[evs.length - 1];
+  const pct = pkgDone(evs) ? 100 : last?.pkgPct ?? 0;
+  const state = pkgDone(evs) ? "已完成" : "进行中";
+  return trunc(`第 ${idx + 1}/${pkgs.length} 个：${pkg} ${pct}% ${state}`, 110);
+}
+
+function pkgSummary(events: Event[]): string {
+  const pkgs = [...new Set(events.map((e) => e.pkg).filter(Boolean))] as string[];
+  if (pkgs.length <= 1) return "";
+  const finished: string[] = [];
+  let running = "";
+  for (const pkg of pkgs) {
+    const evs = events.filter((e) => e.pkg === pkg);
+    const lastPkg = evs[evs.length - 1];
+    const bad = evs.some((e) => e.level === "fail");
+    const done = /published|安装/.test(lastPkg?.msg ?? "") || evs.some((e) => (e.msg ?? "").includes("✓ published"));
+    if (bad) finished.push(`${pkg}(失败)`);
+    else if (done) finished.push(pkg);
+    else running = `${pkg} ${lastPkg?.pct ?? 0}%`;
+  }
+  const left = finished.length ? `已完成 ${finished.join("、")}` : "";
+  const right = running ? `进行中 ${running}` : "";
+  return [left, right].filter(Boolean).join(" · ");
 }
 
 function icon(level: string): string {
@@ -240,85 +291,69 @@ function icon(level: string): string {
  *   3. 各阶段缩写：✓版本 ✓类型 ✓单测 !publish ✓registry ✓pi
  * 纯文本、无 ANSI：TUI 直接显示，pi-web 走 ansi_up 也不会出错。
  */
-export function renderWidget(events: Event[], title: string, barWidth = 22): string[] | undefined {
+export function renderWidget(events: Event[], title: string, barWidth = 22, rot = 0): string[] | undefined {
   if (events.length === 0) return undefined;
   const last = events[events.length - 1];
+  const phases = foldPhases(events);
   const failed = events.some((e) => e.level === "fail");
   const done = last.pct >= 100 && !failed;
-  const status = failed ? "失败" : done ? "完成" : "发布中";
+  const status = failed ? "失败" : done ? "完成" : "进行中";
   const filled = Math.round((barWidth * Math.min(100, last.pct)) / 100);
   const bar = "█".repeat(filled) + "░".repeat(Math.max(0, barWidth - filled));
-  const phases = foldPhases(events);
-  const cur = phases[phases.length - 1];
 
-  const line1 = trunc(`发布 ${title}  ${bar} ${String(last.pct).padStart(3)}%  ${status} · ${last.elapsed}`, 100);
-  const line2 = done
-    ? `✓ 完成 · PUBLISHED ${title.split(" ").slice(-1)[0]}`
-    : trunc(`${icon(failed ? "fail" : cur?.level ?? "pending")} ${cur?.label ?? ""}${cur?.detail ? ` — ${cur.detail}` : ""}`, 100);
-  const pkgs = [...new Set(events.map((e) => e.pkg).filter(Boolean))] as string[];
-  let line3: string;
-  if (pkgs.length > 1) {
-    // 多包发布：每个包一个状态块，比「阶段串」更有用
-    line3 = trunc(
-      pkgs
-        .map((pkg) => {
-          const evs = events.filter((e) => e.pkg === pkg);
-          const lastOfPkg = evs[evs.length - 1];
-          const bad = evs.some((e) => e.level === "fail");
-          const donePkg = lastOfPkg && (lastOfPkg.msg ?? "").includes("published") || (lastOfPkg?.pct ?? 0) >= 100;
-          const mark = bad ? "✗" : donePkg ? "✓" : "▸";
-          const pct = pkgs.length ? Math.round(((lastOfPkg?.pct ?? 0) - 0) ) : 0;
-          return `${mark}${pkg}${donePkg || bad ? "" : ` ${pct}%`}`;
-        })
-        .join("  "),
-      100,
-    );
-  } else {
-    const trailPhases = phases.slice(1).filter((p) => p.label !== "完成");
-    line3 = trunc(trailPhases.map((p) => `${icon(p.level)}${p.label}`).join("  "), 100);
-  }
+  const line1 = trunc(`发布 ${title}   ${bar} ${String(last.pct).padStart(3)}%   ${status} · 已用 ${last.elapsed}`, 110);
+  const line2 = failed
+    ? trunc(`失败：${currentText(last, phases)}`, 110)
+    : done
+      ? `全部完成${last.pkg ? `：${last.pkg}` : ""}`
+      : trunc(`正在：${currentText(last, phases)}`, 110);
+  const multi = new Set(events.map((e) => e.pkg).filter(Boolean)).size > 1;
+  const line3 = multi
+    ? rotateLine(events, rot)
+    : trunc(phases.slice(-4).map((p) => `${icon(p.level)}${p.label}`).join("  "), 110);
   return [line1, line2, line3];
 }
 
-/** 卡片版（贴到会话里用） */
+/** `pi-release-20261208-192600-db-ssh-feishu.ndjson` → `db、ssh、feishu`；老的 `<pkg>-release-<ver>` → `<pkg> <ver>` */
+function titleOf(path: string): string {
+  const name = path.split("/").pop()!.replace(/\.ndjson$/, "");
+  const many = /^pi-release-\d{8}-\d{3,6}-(.+)$/.exec(name);
+  if (many) return many[1].split("-").join("、");
+  return name.replace(/^(.+)-release-(.+)$/, "$1 $2");
+}
+
+function statusOf(events: Event[]): string {
+  if (events.some((e) => e.level === "fail")) return "失败";
+  return (events[events.length - 1]?.pct ?? 0) >= 100 ? "完成" : "进行中";
+}
+
+/** 卡片版（贴进会话用，中文，和面板同源） */
 export function renderCard(events: Event[], title: string, width = 72): string {
-  if (events.length === 0) return `（还没有进度：${title}）`;
+  if (events.length === 0) return `还没有进度：${title}`;
   const last = events[events.length - 1];
+  const phases = foldPhases(events);
   const inner = width - 4;
-  const failed = events.some((e) => e.level === "fail");
-  const done = last.pct >= 100 && !failed;
-  const status = failed ? "失败" : done ? "完成" : "发布中";
+  const status = statusOf(events);
   const barLen = Math.max(10, inner - 12);
   const filled = Math.round((barLen * Math.min(100, last.pct)) / 100);
   const bar = "█".repeat(filled) + "░".repeat(barLen - filled);
-
-  const padTo = (s: string, w: number) => s + " ".repeat(Math.max(0, w - visWidth(s)));
-  const pad = (s: string) => padTo(s, inner);
+  const pad = (s: string) => s + " ".repeat(Math.max(0, inner - visWidth(s)));
   const line = (s: string) => `│ ${pad(trunc(s, inner))} │`;
   const head = `─ 发布 ${title} `;
   const top = "┌" + head + "─".repeat(Math.max(0, width - 2 - visWidth(head) - 7)) + ` ${String(last.pct).padStart(3)}% ─┐`;
-  const tail = ` 用时 ${last.elapsed} `;
-  const multiPkg = new Set(events.map((e) => e.pkg).filter(Boolean)).size > 1;
-  const rows = foldPhases(events).map((p) => {
-    const label = multiPkg && p.pkg ? `${p.pkg}:${p.label || p.name}` : p.label || p.name;
-    const detail = p.detail && p.detail !== label ? p.detail : p.name !== label ? p.name : "";
-    return `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${padTo(label, 8)} ${detail}`.trimEnd();
+  const tail = ` 已用 ${last.elapsed} `;
+  const rows = phases.map((p) => {
+    const label = p.pkg ? `${p.pkg}：${p.label}` : p.label;
+    const row = `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${label}${p.detail ? ` — ${p.detail}` : ""}`;
+    return line(row);   // 先截断再补边，避免行尾出现「…」
   });
   return [
     top,
     line(`${bar}  ${status}`),
     "│ " + " ".repeat(inner) + " │",
-    ...rows.slice(-8).map(line),
+    ...rows.slice(-8),
     "└" + "─".repeat(Math.max(0, width - 2 - tail.length)) + tail + "─┘",
   ].join("\n");
-}
-
-/** `pi-release-20261208-1926-db-ssh-feishu.ndjson` → `db+ssh+feishu`；老的 `<pkg>-release-<ver>` → `<pkg> <ver>` */
-function titleOf(path: string): string {
-  const name = path.split("/").pop()!.replace(/\.ndjson$/, "");
-  const many = /^pi-release-\d{8}-\d{3,6}-(.+)$/.exec(name);
-  if (many) return many[1].split("-").join("+");
-  return name.replace(/^(.+)-release-(.+)$/, "$1 $2");
 }
 
 function P_notice(msg: string): void {
@@ -353,6 +388,18 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
   };
 
   const tick = () => {
+    // 任何渲染/解析异常都不能弄死定时器（否则面板静默消失，正是「进度不显示」的一个成因）
+    try {
+      tickOnce();
+    } catch (e) {
+      if (!warnedCrash) {
+        warnedCrash = true;
+        P_notice(`渲染进度失败（已忽略）：${(e as Error)?.message ?? e}`);
+      }
+    }
+  };
+
+  const tickOnce = () => {
     if (!ctxRef) return;
     const pinned = process.env.PI_RELEASE_PROGRESS;
     let path = pinned;
@@ -418,7 +465,12 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
       }
     }
     const title = titleOf(path);
-    const lines = renderWidget(events, title);
+    const nowRot = Date.now();
+    if (nowRot - lastRot > 3000) {
+      lastRot = nowRot;
+      rot += 1;
+    }
+    const lines = renderWidget(events, title, 22, rot);
     if (!lines) return;
     const last = events[events.length - 1];
     if (last.pct >= 100 || events.some((e) => e.level === "fail")) {
@@ -464,6 +516,9 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
   })();
   let warnedStale = false;
   let warnedForeign = false;
+  let warnedCrash = false;
+  let rot = 0;
+  let lastRot = 0;
 
   pi.on("session_start", async (_event, ctx: any) => {
     // 扩展文件被改过（我在开发它）：提醒一次，让用户自己决定要不要 reload
