@@ -124,10 +124,14 @@ ln -sf ~/01_work/02_code/39_pi/pi-plugins/scripts/pi-release-widget.ts \
 它 tail `release.py` 写的 `/tmp/<pkg>-release-<ver>.ndjson`，用 `setWidget` 渲染 3 行；面板标题与状态栏前缀固定为 **「pi插件发布」**（中文短标签，pi-web 不会把它截成 `release-pr…`）：
 
 ```
-发布 feishu 0.1.100  ██████████████████████ 100%  完成 · 00:23
-✓ 完成 · PUBLISHED 0.1.100
-✓版本  ✓文件  ✓类型  ✓单测  !publish  ✓registry  ✓pi
+发布 feishu 12-09   ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱  66%   进行中 · 已用 01:20
+等待 00:54 · 上传到 npm — 等待浏览器确认中…（npm 已静默 24s）
+✓准备  ✓计算版本  ✓类型检查  ✓运行单测  ·上传到 npm  ·等待 npm 生效
 ```
+
+- **与日报/周报面板同一套色板**（`~/.agents/skills/_shared/pi-report-widget.ts`）：进度条实心淡绿 `#81c784` + 未填充暗灰绿 `#3c4641`，状态分色（完成绿 / 失败红 / 等待·停滞琥珀 / 进行中灰），阶段行也按状态着色。两个面板在同一会话里上下挨着时观感一致
+- **三种「慢」分得清**：`正在：` 表示在干活；`等待 00:54 · 上传到 npm` 表示本来就该等（浏览器授权 / 等 npm 生效 / 等 daemon 连上）；`已等待 02:01 · 停在「运行单测」` 表示超时没动静（单测阈值 90s，publish 与等待类 30s，其余 20s）
+- **阶段行自适应宽度**：完整标签放不下就退成 `✓简称`，再放不下只留符号——pi-web 窄面板里不会折成两行
 
 - **pi-web 也支持**：pi-web 的扩展 UI 上下文实现了 `setWidget`，把 `widgetLines` 下发到聊天面板（默认展开 3 行，所以这里刻意只输出 3 行，开箱即见、不用点开）
 - 免配置：自动挑 `/tmp` 里最近 15 分钟更新过的 `*-release-*.ndjson`；也可以 `PI_RELEASE_PROGRESS=/path/to.ndjson pi`

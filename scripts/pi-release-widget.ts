@@ -147,27 +147,66 @@ export function readEvents(path: string): Event[] {
   }
 }
 
+/* ---------------------------------------------------------------- 配色
+ *
+ * 与 `~/.agents/skills/_shared/pi-report-widget.ts`（日报/周报面板）同一套色板，
+ * 两个面板在同一个会话里上下挨着时观感一致。
+ *   · 进度条实心用淡绿 #81c784，未填充用暗灰绿 #3c4641（浅色主题下不显重）
+ *   · 状态分色：完成绿 / 失败红 / 等待或停滞琥珀 / 进行中灰
+ * TUI 的 Text 走 wrapTextWithAnsi 保留颜色，pi-web 走 ansi_to_html 也认。
+ */
+const C_FILL = "\x1b[38;2;129;199;132m"; // 淡绿 #81c784
+const C_EMPTY = "\x1b[38;2;60;70;65m"; // 暗灰绿，只做底色
+const C_DIM = "\x1b[38;2;150;150;150m";
+const C_WARN = "\x1b[38;2;230;180;80m";
+const C_FAIL = "\x1b[38;2;229;115;115m";
+const C_OK = "\x1b[38;2;129;199;132m";
+const C_BOLD = "\x1b[1m";
+const C_RESET = "\x1b[0m";
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
+/** 上色（空串直接返回，避免留下孤立的重置序列） */
+function paint(text: string, color: string): string {
+  return text ? `${color}${text}${C_RESET}` : "";
+}
+
 function visWidth(s: string): number {
   let w = 0;
-  for (const ch of s) {
+  // 先剥 ANSI：着色后的字符串直接量宽度会把转义序列算进去，导致补边/截断全歪
+  for (const ch of s.replace(ANSI_RE, "")) {
     const cp = ch.codePointAt(0) ?? 0;
     w += cp >= 0x2e80 && cp <= 0xa4cf ? 2 : 1;
   }
   return w;
 }
 
-/** 截断到指定显示宽度，超出补省略号（不切半个汉字） */
+/** 截断到指定显示宽度，超出补省略号（不切半个汉字；入参请传未着色的纯文本） */
 function trunc(s: string, width: number): string {
-  if (visWidth(s) <= width) return s;
+  const plain = s.replace(ANSI_RE, "");
+  if (visWidth(plain) <= width) return s;
   let out = "";
   let w = 0;
-  for (const ch of s) {
+  for (const ch of plain) {
     const cw = visWidth(ch);
     if (w + cw > width - 1) break;
     out += ch;
     w += cw;
   }
   return out + "…";
+}
+
+/** 进度条：实心淡绿 + 未填充暗灰绿（与日报面板同一套字形） */
+function paintBar(filled: number, total: number, pct: number, failed = false): string {
+  const f = Math.min(total, Math.max(0, filled));
+  const fillColor = failed ? C_FAIL : C_FILL;
+  const body = paint("▰".repeat(f), fillColor);
+  const rest = paint("▱".repeat(Math.max(0, total - f)), C_EMPTY);
+  return `${body}${rest}`;
+}
+
+function clock(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
 /** 阶段名 → 中文短标签（面板上不再出现 registry / publish 这种裸单词） */
@@ -224,6 +263,11 @@ export function foldPhases(events: Event[]): Phase[] {
       if (!keep && detail) cur.detail = detail;
     }
   }
+  // 整份发布已完成时，停在 pending 的阶段（没发过 ok 的那几个）也算完成，
+  // 否则完成态第三行会挂几个 `·`，看起来像还有活没干。
+  const lastPct = events[events.length - 1]?.pct ?? 0;
+  const allDone = lastPct >= 100 && !phases.some((p) => p.level === "fail");
+  if (allDone) for (const p of phases) if (p.level === "pending") p.level = "ok";
   return phases;
 }
 
@@ -275,8 +319,13 @@ function rotateLine(events: Event[], rot: number): string {
   const evs = events.filter((e) => e.pkg === pkg);
   const last = evs[evs.length - 1];
   const pct = pkgDone(evs) ? 100 : last?.pkgPct ?? 0;
-  const state = pkgDone(evs) ? "已完成" : "进行中";
-  return trunc(`第 ${idx + 1}/${pkgs.length} 个：${pkg} ${pct}% ${state}`, 110);
+  const bad = evs.some((e) => e.level === "fail");
+  const done = pkgDone(evs);
+  const state = bad ? "失败" : done ? "已完成" : "进行中";
+  // 多包轮播这一行也上色：失败红 / 完成绿 / 进行中灰，跟单包的阶段行观感一致
+  const head = `${C_DIM}第 ${idx + 1}/${pkgs.length} 个：${C_RESET}${pkg} `;
+  const mid = `${String(pct).padStart(3)}% `;
+  return trunc(head + mid + paint(state, bad ? C_FAIL : done ? C_OK : C_DIM), 110);
 }
 
 function pkgSummary(events: Event[]): string {
@@ -299,37 +348,125 @@ function pkgSummary(events: Event[]): string {
 }
 
 function icon(level: string): string {
-  return level === "ok" ? "✓" : level === "fail" ? "✗" : level === "warn" ? "!" : "…";
+  // pending 用 `·` 而不是 `…`：`…` 在日报面板里是「等待中」，两个面板挨着看会混。
+  return level === "ok" ? "✓" : level === "fail" ? "✗" : level === "warn" ? "!" : "·";
+}
+
+/** 阶段状态的配色：完成绿、失败红、警告琥珀、未开始灰 */
+function levelColor(level: string): string {
+  return level === "fail" ? C_FAIL : level === "warn" ? C_WARN : level === "ok" ? C_OK : C_DIM;
+}
+
+/**
+ * 每个阶段的「多久没新事件就该说在等」阈值（ms）。
+ * release.py 会为浏览器授权与 registry 轮询发 8s 心跳，所以这里主要给
+ * 「本来就该慢」的阶段放宽，其余用默认值——停滞要能看出来，
+ * 否则和「正在慢慢跑」在屏幕上长得一模一样。
+ */
+const IDLE_DEFAULT_MS = 20_000;
+const PHASE_IDLE: [RegExp, number][] = [
+  [/^单测/, 90_000], // 偶发失败会重试一轮
+  [/^上传到 npm|^npm publish/, 30_000], // 等人在浏览器点授权
+  [/^等|^等待|^重启/, 30_000],
+];
+
+function idleLimitMs(phaseName: string): number {
+  const bare = (phaseName ?? "").replace(/^([a-z]+):\s*/i, "").trim();
+  for (const [re, ms] of PHASE_IDLE) if (re.test(bare)) return ms;
+  return IDLE_DEFAULT_MS;
+}
+
+/** 「本来就该慢」的阶段：等 npm 生效 / 等浏览器授权 / 等 daemon 连上 —— 显示成「等待 xx」而不是「停在 xx」 */
+function isWaitPhase(phaseName: string, detail = ""): boolean {
+  const bare = (phaseName ?? "").replace(/^([a-z]+):\s*/i, "").trim();
+  if (/^(等|等待|重启)/.test(bare) || /npm 源|registry|授权|连上/.test(bare)) return true;
+  // 阶段名看着像在干活，但明细已经是「等」了（例如 publish 阶段卡在浏览器授权）
+  return /等待|等待中|授权/.test(detail);
+}
+
+/** 阶段名压到 4 个显示宽度内，超了取前 3 个汉字 + …（第三行排版用） */
+function compactLabel(label: string): string {
+  const bare = label.replace(/与.*$/, "").trim();
+  const cjk = [...bare];
+  const w = cjk.reduce((a, c) => a + ((c.codePointAt(0) ?? 0) >= 0x2e80 ? 1 : 0.5), 0);
+  if (w <= 4) return bare;
+  return cjk.slice(0, 3).join("") + "…";
 }
 
 /**
  * 3 行面板（pi-web 的 widget 默认只展开 3 行，所以刻意做成 3 行）：
- *   1. 标题 + 进度条 + 百分比 + 状态 + 用时
- *   2. 当前节点 + 明细
- *   3. 各阶段缩写：✓版本 ✓类型 ✓单测 !publish ✓registry ✓pi
- * 纯文本、无 ANSI：TUI 直接显示，pi-web 走 ansi_up 也不会出错。
+ *   1. 发布 feishu 12-09   ▰▰▰▰▰▰▱▱▱▱ 62%   进行中 · 已用 01:26
+ *   2. 正在：上传到 npm — @nsyan/feishu@0.1.111
+ *   3. ✓准备  ✓计算版本  ✓类型检查  ✓运行单测  …上传到 npm  ·等待 npm 生效
+ * 带 ANSI 淡绿色：与日报/周报面板同一套色板（TUI 与 pi-web 都认）。
  */
-export function renderWidget(events: Event[], title: string, barWidth = 22, rot = 0): string[] | undefined {
+export function renderWidget(events: Event[], title: string, barWidth = 22, rot = 0, now = Date.now()): string[] | undefined {
   if (events.length === 0) return undefined;
   const last = events[events.length - 1];
   const phases = foldPhases(events);
   const failed = events.some((e) => e.level === "fail");
   const done = last.pct >= 100 && !failed;
   const status = failed ? "失败" : done ? "完成" : "进行中";
+  const statusColor = failed ? C_FAIL : done ? C_OK : C_DIM;
   const filled = Math.round((barWidth * Math.min(100, last.pct)) / 100);
-  const bar = "█".repeat(filled) + "░".repeat(Math.max(0, barWidth - filled));
+  const bar = paintBar(filled, barWidth, last.pct, failed);
 
-  const line1 = trunc(`发布 ${title}   ${bar} ${String(last.pct).padStart(3)}%   ${status} · 已用 ${last.elapsed}`, 110);
-  const line2 = failed
-    ? trunc(`失败：${currentText(last, phases)}`, 110)
-    : done
-      ? `全部完成${last.pkg ? `：${last.pkg}` : ""}`
-      : trunc(`正在：${currentText(last, phases)}`, 110);
+  // 第一行：标题（含日期）+ 进度条 + 百分比 + 状态 + 用时。进度条带 ANSI，不能整行 trunc。
+  const day = new Date(events[0]?.ts ? events[0].ts * 1000 : Date.now());
+  const dateStr = `${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+  const line1 =
+    `${C_BOLD}发布 ${title}${C_RESET} ${C_DIM}${dateStr}${C_RESET}   ${bar} ` +
+    `${C_BOLD}${String(last.pct).padStart(3)}%${C_RESET}   ` +
+    `${paint(status, statusColor)} ${C_DIM}· 已用 ${last.elapsed}${C_RESET}`;
+
+  // 第二行：现在在干什么。四种状态分开写，别把「等」装成「进行中」。
+  const cur = phases[phases.length - 1];
+  const curName = (cur?.name ?? last.phase ?? "").replace(/^([a-z]+):\s*/i, "").trim();
+  const curLabel = cur?.label ?? shortPhase(last.phase ?? "");
+  const detail = cn((last.msg ?? "").replace(/^[▸✓!✗…]\s*/, "").replace(/^([a-z]+):\s*/i, "")).trim();
+  const dup = !detail || detail === curName || detail === curLabel || curName.includes(detail) || curLabel.includes(detail);
+  const tail = dup ? "" : ` ${C_DIM}— ${trunc(detail, 46)}${C_RESET}`;
+  const idleSec = Math.max(0, (now - (last.ts ?? 0) * 1000) / 1000);
+
+  let line2: string;
+  if (failed) {
+    line2 = `${C_FAIL}失败：${trunc(currentText(last, phases), 100)}${C_RESET}`;
+  } else if (done) {
+    line2 = `${C_OK}全部完成${C_RESET}${last.pkg ? `${C_DIM}：${last.pkg} 100%${C_RESET}` : ""}${tail}`;
+  } else if (isWaitPhase(curName, detail)) {
+    // 等 npm 生效 / 等浏览器授权：本来就慢，报「等了多久」比报「正在」有用。
+    // 阶段名本身已带「等待」时不再叠一层（否则「等待 等待 npm 生效 00:30」）。
+    const waitLabel = trunc(curLabel.replace(/^(等待|等)\s*/, "") || curLabel, 20);
+    line2 = `${C_WARN}等待 ${clock(idleSec)}${C_RESET} ${C_DIM}· ${waitLabel}${C_RESET}${tail}`;
+  } else if (idleSec * 1000 > idleLimitMs(curName)) {
+    line2 = `${C_WARN}已等待 ${clock(idleSec)}${C_RESET} ${C_DIM}· 停在「${trunc(curLabel, 16)}」${C_RESET}${tail}`;
+  } else {
+    line2 = `${C_DIM}正在：${C_RESET}${trunc(curLabel, 20)}${tail}`;
+  }
+
+  // 第三行：多包时轮播单包进度；单包时按宽度自适应排阶段缩写
   const multi = new Set(events.map((e) => e.pkg).filter(Boolean)).size > 1;
   const line3 = multi
     ? rotateLine(events, rot)
-    : trunc(phases.slice(-4).map((p) => `${icon(p.level)}${cn(p.label)}`).join("  "), 110);
+    : fitStages(phases, Math.max(60, barWidth * 3 + 20));
   return [line1, line2, line3];
+}
+
+/** 阶段行自适应：完整标签放不下就退成「✓简称」→ 只留符号，避免在 pi-web 窄面板里折成两行 */
+function fitStages(phases: Phase[], maxWidth: number): string {
+  const sep = `${C_DIM}  ${C_RESET}`;
+  const build = (mode: "full" | "short" | "icon") =>
+    phases.map((p) => {
+      const text =
+        mode === "icon" ? icon(p.level) : `${icon(p.level)}${mode === "full" ? cn(p.label) : compactLabel(cn(p.label))}`;
+      return paint(text, levelColor(p.level));
+    });
+  for (const mode of ["full", "short", "icon"] as const) {
+    const parts = build(mode);
+    const width = parts.reduce((a, x) => a + visWidth(x), 0) + 2 * Math.max(0, parts.length - 1);
+    if (width <= maxWidth || mode === "icon") return parts.join(sep);
+  }
+  return build("icon").join(sep);
 }
 
 /** `pi-release-20261208-192600-db-ssh-feishu.ndjson` → `db、ssh、feishu`；老的 `<pkg>-release-<ver>` → `<pkg> <ver>` */
@@ -352,9 +489,10 @@ export function renderCard(events: Event[], title: string, width = 72): string {
   const phases = foldPhases(events);
   const inner = width - 4;
   const status = statusOf(events);
+  const failed = events.some((e) => e.level === "fail");
   const barLen = Math.max(10, inner - 12);
   const filled = Math.round((barLen * Math.min(100, last.pct)) / 100);
-  const bar = "█".repeat(filled) + "░".repeat(barLen - filled);
+  const bar = paintBar(filled, barLen, last.pct, failed);
   const pad = (s: string) => s + " ".repeat(Math.max(0, inner - visWidth(s)));
   const line = (s: string) => `│ ${pad(trunc(s, inner))} │`;
   const head = `─ 发布 ${title} `;
@@ -362,12 +500,15 @@ export function renderCard(events: Event[], title: string, width = 72): string {
   const tail = ` 已用 ${last.elapsed} `;
   const rows = phases.map((p) => {
     const label = p.pkg ? `${p.pkg}：${p.label}` : p.label;
-    const row = `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${label}${p.detail ? ` — ${p.detail}` : ""}`;
-    return line(row);   // 先截断再补边，避免行尾出现「…」
+    // 先把纯文本截好、补好边，再上色——顺序反了 visWidth 会把转义序列算进宽度。
+    // replace 的旧值必须用**截断后**的 shown，用未截断的 head 匹配不上（会漏色）。
+    const head = `${icon(p.level)} ${String(p.pct).padStart(3)}%  ${label}${p.detail ? ` — ${p.detail}` : ""}`;
+    const shown = trunc(head, inner);
+    return `│ ${pad(shown)} │`.replace(shown, paint(shown, levelColor(p.level)));
   });
   return [
     top,
-    line(`${bar}  ${status}`),
+    line(`${bar}  ${status}`).replace(status, paint(status, failed ? C_FAIL : status === "完成" ? C_OK : C_DIM)),
     "│ " + " ".repeat(inner) + " │",
     ...rows.slice(-8),
     "└" + "─".repeat(Math.max(0, width - 2 - tail.length)) + tail + "─┘",
@@ -488,7 +629,8 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
       lastRot = nowRot;
       rot += 1;
     }
-    const lines = renderWidget(events, title, 22, rot);
+    // 1s 刷新一次：`已等待` 与 `等待 npm 源 00:37` 这类计时需要走动
+    const lines = renderWidget(events, title, 22, rot, Date.now());
     if (!lines) return;
     const last = events[events.length - 1];
     if (last.pct >= 100 || events.some((e) => e.level === "fail")) {
@@ -507,7 +649,12 @@ export default function piReleaseWidget(pi: ExtensionAPI): void {
       const st = statusOf(events);
       const phaseLabel = shortPhase(last.phase ?? "");
       const text = `${last.pct}% ${st}${phaseLabel && phaseLabel !== st ? ` · ${phaseLabel}` : ""}`;
-      ctxRef.ui?.setStatus?.(STATUS_KEY, text.slice(0, 80));
+      // 状态栏也上色：pi-web 里 widget 可能被折起来，这一行是唯一的常驻可见信息。
+      // 先拼纯文本再按**可见宽度**截（不能直接 slice，会把 ANSI 转义序列切一半）。
+      const stColor = st === "失败" ? C_FAIL : st === "完成" ? C_OK : C_DIM;
+      const plain = `${String(last.pct).padStart(3)}% ${st}${phaseLabel && phaseLabel !== st ? ` · ${phaseLabel}` : ""}`;
+      const statusLine = paint(trunc(plain, 60), stColor);
+      ctxRef.ui?.setStatus?.(STATUS_KEY, statusLine);
     } catch {
       // 宿主没有 widget/status 能力（如 --print）：静默跳过
     }
