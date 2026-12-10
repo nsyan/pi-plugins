@@ -452,21 +452,38 @@ export function renderWidget(events: Event[], title: string, barWidth = 22, rot 
   return [line1, line2, line3];
 }
 
-/** 阶段行自适应：完整标签放不下就退成「✓简称」→ 只留符号，避免在 pi-web 窄面板里折成两行 */
+/**
+ * 阶段行排版：优先显示**最近几个**阶段，再按宽度选标签详细度。
+ *
+ * 旧版想一次显示全部阶段，结果一多就必然退化：一次发布有 12 个阶段，
+ * 完整标签要 130+ 列，自适应逻辑一路退到「只留符号」，屏幕上剩下 12 个裸 ✓——
+ * 等于什么都没说。现在改成先限定数量（最多 6 个、至少 3 个），再决定详细度。
+ */
 function fitStages(phases: Phase[], maxWidth: number): string {
   const sep = `${C_DIM}  ${C_RESET}`;
-  const build = (mode: "full" | "short" | "icon") =>
-    phases.map((p) => {
-      const text =
-        mode === "icon" ? icon(p.level) : `${icon(p.level)}${mode === "full" ? cn(p.label) : compactLabel(cn(p.label))}`;
+  const build = (list: Phase[], mode: "full" | "short") =>
+    list.map((p) => {
+      const text = `${icon(p.level)}${mode === "full" ? cn(p.label) : compactLabel(cn(p.label))}`;
       return paint(text, levelColor(p.level));
     });
-  for (const mode of ["full", "short", "icon"] as const) {
-    const parts = build(mode);
-    const width = parts.reduce((a, x) => a + visWidth(x), 0) + 2 * Math.max(0, parts.length - 1);
-    if (width <= maxWidth || mode === "icon") return parts.join(sep);
+  const widthOf = (parts: string[]) =>
+    parts.reduce((a, x) => a + visWidth(x), 0) + 2 * Math.max(0, parts.length - 1);
+
+  // 阶段太多时只保留最近的：用户关心「现在在哪、前面过了哪些」
+  for (const mode of ["full", "short"] as const) {
+    for (let keep = Math.min(6, phases.length); keep >= 3; keep--) {
+      const tail = phases.slice(-keep);
+      const parts = build(tail, mode);
+      if (widthOf(parts) <= maxWidth) {
+        const dropped = phases.length - keep;
+        return (dropped > 0 ? `${C_DIM}…${C_RESET}${sep}` : "") + parts.join(sep);
+      }
+    }
   }
-  return build("icon").join(sep);
+  // 实在放不下（极窄终端）：退成最近 3 个的符号，至少还能看出完成/失败
+  return build(phases.slice(-3), "short")
+    .map((x) => x.replace(/[^\x00-\x7f\u4e00-\u9fff…]/g, ""))
+    .join(sep);
 }
 
 /** `pi-release-20261208-192600-db-ssh-feishu.ndjson` → `db、ssh、feishu`；老的 `<pkg>-release-<ver>` → `<pkg> <ver>` */

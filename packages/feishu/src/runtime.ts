@@ -12,7 +12,10 @@ import {
   BUSY_PREVIEW_TTL_MS,
   CARD_PATCH_MIN_INTERVAL_MS,
   INDEX_DEBOUNCE_MS,
-  LINK_NOTICE_FLAP_WINDOW_MS,
+  LINK_NOTICE_GRACE_MS,
+  LINK_NOTICE_SLEEP_FACTOR,
+  LINK_NOTICE_SLEEP_WAKE_WINDOW_MS,
+  LINK_NOTICE_TICK_MS,
   PROJECT_ROW_COMPONENTS,
   REPLAY_PAGE_BUDGET_BYTES,
   SESSION_ROW_COMPONENTS,
@@ -147,7 +150,14 @@ export class FeishuRuntime {
   /** 占用卡暂存的未发送文本（#12） */
   #pendingSends = new PendingSendStore({ ttlMs: BUSY_PREVIEW_TTL_MS, now: () => this.#now() });
   /** 断线/恢复通知状态机（#7） */
-  #link = new LinkNoticeState({ flapWindowMs: LINK_NOTICE_FLAP_WINDOW_MS });
+  #link = new LinkNoticeState({
+    graceMs: LINK_NOTICE_GRACE_MS,
+    sleepWakeWindowMs: LINK_NOTICE_SLEEP_WAKE_WINDOW_MS,
+    intervalMs: LINK_NOTICE_TICK_MS,
+    sleepFactor: LINK_NOTICE_SLEEP_FACTOR,
+  });
+  /** 上一次 sweeper tick 的时刻：给 LinkNoticeState 判「系统是不是刚睡过」 */
+  #lastTickAt = 0;
   /** 队列被清空的延迟判定（区分「followUp 被消费」与「真的被清空」） */
   #queueClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
   #sweeper?: ReturnType<typeof setInterval>;
@@ -214,13 +224,20 @@ export class FeishuRuntime {
       now: this.#now,
     });
     this.#rebuildIndex();
+    this.#lastTickAt = this.#now();
     this.#sweeper = setInterval(() => {
       void this.#host.sweepIdle().then((keys) => keys.length && this.#log(`idle dispose: ${keys.join(",")}`));
       const swept = this.#pendingSends.sweep();
       if (swept) this.#log(`pending send swept: ${swept}`);
-      // 被节流的「断开」如果一直没恢复，窗口过后补一张（#7）
-      if (this.#link.tick(this.#now()) === "notify-down") void this.#notifyLink(false);
-    }, 60_000);
+      // 断线通知：#7 的两个判断都在 tick 里——睡醒检测（实际间隔远超 60s）与
+      // 「断线持续超过 graceMs 才值得打扰」。睡眠期的断线一律静默，
+      // 否则合盖一夜会收到十几对「断开/恢复」卡（真实事故，见 link-notice.ts 注释）。
+      const now = this.#now();
+      const action = this.#link.tick(now, this.#lastTickAt);
+      if (action === "notify-down") void this.#notifyLink(false);
+      else if (action === "notify-up") void this.#notifyLink(true);
+      this.#lastTickAt = now;
+    }, LINK_NOTICE_TICK_MS);
     const { stale, total } = this.#bindings.validate();
     this.#log(`started: bindings=${total} stale=${stale.length} index=${this.#index.length} sessions, owner=${this.#cfg.ownerOpenId ? "bound" : "provisioning"}`);
   }
@@ -565,12 +582,25 @@ export class FeishuRuntime {
 
   #onLinkUp(): void {
     this.#log("ws reconnected");
-    if (this.#link.onUp(this.#now()) === "notify-up") void this.#notifyLink(true);
+    // 注意：`onUp` 现在只记录「待确认的恢复」，不直接发卡。
+    // DarkWake 里的 reconnected 往往跟着一次睡眠，当场发「已恢复」是谎报，
+    // 确认放在下一次 sweeper tick（见 link-notice.ts 的 #pendingUpAt）。
+    this.#link.onUp(this.#now());
   }
 
   async #notifyLink(up: boolean): Promise<void> {
     const chatId = this.#ownerChat();
     if (!chatId) return;
+    // 发卡前先看通道：断线时 ws 本身就是断的，这时硬发一张「已恢复/已断开」
+    // 只会变成一条 `link notice failed: getaddrinfo ENOTFOUND` 日志。
+    // 恢复卡例外——`onUp` 只会在真的连上后触发，此时通道可用。
+    if (!up) {
+      const st = this.#channel.getConnectionStatus?.();
+      if (st?.state === "failed") {
+        this.#log("skip link notice: ws 已放弃重连（state=failed）");
+        return;
+      }
+    }
     const card = up
       ? buildCard({
           title: "已恢复连接",

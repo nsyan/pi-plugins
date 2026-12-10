@@ -18,8 +18,23 @@ export const STREAM_BODY_BUDGET_BYTES = 28 * 1024;
  *  不落盘：daemon 重启后丢失是预期（重启时正在跑的那轮也一起没了）。 */
 export const BUSY_PREVIEW_TTL_MS = 30 * 60 * 1000;
 
-/** 断线通知的抖动合并窗口（#7）：窗口内反复断连只发第一张「断开」卡，恢复时补一张闭环。 */
-export const LINK_NOTICE_FLAP_WINDOW_MS = 60 * 1000;
+/**
+ * 断线通知的「确认阈值」（#7）：断线持续超过它才值得打扰用户。
+ * 比它短的断线（DarkWake 抖动、Wi-Fi 重连）两张卡都不发。
+ *
+ * ⚠ 不要试图靠调大这个值来解决「整夜刷屏」：macOS 合盖后的 DarkWake 间隔是 15–20 分钟，
+ * 断线时长本身就等于这个间隔，任何「按断线时长」的阈值都分不开睡眠与真故障。
+ * 睡眠期的断线由 LinkNoticeState 的「睡醒检测」（tick 的实际间隔）判定，与这个值无关。
+ */
+export const LINK_NOTICE_GRACE_MS = 5 * 60 * 1000;
+
+/** 睡醒检测：sweeper 的实际间隔超过 `LINK_NOTICE_TICK_MS * LINK_NOTICE_SLEEP_FACTOR`
+ *  就判定系统睡过（正常 60s，睡一夜后第一次 tick 会隔十几分钟）。 */
+export const LINK_NOTICE_TICK_MS = 60 * 1000;
+export const LINK_NOTICE_SLEEP_FACTOR = 2;
+
+/** 唤醒后多久之内的断线一律算「睡眠期断线」（不通知） */
+export const LINK_NOTICE_SLEEP_WAKE_WINDOW_MS = 2 * 60 * 1000;
 
 /** 飞书事件重推窗口 15s/5min/1h/6h（官方「事件订阅概述/FAQ」）。
  *  去重记录必须覆盖最长重推窗口：配小了 daemon 重启后会重复 prompt——
