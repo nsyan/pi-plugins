@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildReplayDoc, countMarkdownTables, findImageTokens, flattenTables, renderItemMarkdown, truncate } from "../src/core/replay";
+import { buildReplayDoc, countMarkdownTables, findImageTokens, flattenTables, formatStamp, renderItemMarkdown, truncate } from "../src/core/replay";
 import { getPage } from "../src/core/paging";
 
 // ---------- fixture：手工合成三形状（分叉 / 压缩 / context_edit） ----------
@@ -155,4 +155,26 @@ test("模型报错的那一轮：历史里要看得见错误，而不是显示�
   });
   const a = doc.find((i) => i.kind === "assistant")!;
   assert.match(a.text, /模型没有返回内容.*429/);
+});
+
+// ---------- 时间戳（用户定案：`👤 我` / `🤖 Pi` 后面跟 `10月1日 18:09`） ----------
+
+test("时间戳：标签后面跟「M月D日 HH:MM」，本地时区，两位补零", () => {
+  assert.equal(formatStamp(new Date(2026, 9, 1, 18, 9).getTime()), "10月1日 18:09");
+  assert.equal(formatStamp(new Date(2026, 0, 12, 9, 5).getTime()), "1月12日 09:05");
+  const docs = buildReplayDoc({
+    branchEntries: [
+      { ...user("u1", null, "问"), timestamp: new Date(2026, 9, 1, 18, 9).toISOString() },
+      { ...assistant("a1", "u1", [{ type: "text", text: "答" }]), timestamp: new Date(2026, 9, 1, 18, 10).toISOString() },
+    ],
+  });
+  assert.equal(renderItemMarkdown(docs[0]), "**👤 我** <font color='grey'>10月1日 18:09</font>\n问");
+  assert.equal(renderItemMarkdown(docs[1]), "**🤖 Pi** <font color='grey'>10月1日 18:10</font>\n答");
+});
+
+test("时间戳：条目缺时间 / 时间非法时不渲染（不出现 Invalid Date）", () => {
+  const doc = buildReplayDoc({ branchEntries: [user("u1", null, "问")] });
+  assert.equal(renderItemMarkdown(doc[0]), "**👤 我**\n问");
+  const bad = buildReplayDoc({ branchEntries: [{ ...user("u2", null, "问"), timestamp: "not-a-time" }] });
+  assert.equal(renderItemMarkdown(bad[0]), "**👤 我**\n问");
 });

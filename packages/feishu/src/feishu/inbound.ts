@@ -1,9 +1,13 @@
 /**
  * 入站命令路由（纯函数，可测）：文本 → 命令对象。卡片回调在 runtime 直接分发。
- * 命令清单：/new /sessions /switch /rename /model /replay /stop /unbind /help /home
+ * 命令清单：/new /sessions /project /switch /rename /model /replay /stop /unbind /help /home
  *
  * 命名原则：**一个命令 = 一个英文单词 = 一个明确动作**，单词含义必须等于执行后的效果
  * （历史事故：`/resume` 第一步出的是项目列表，词不达意）。
+ *
+ * /sessions 与 /project 是**两层、两条命令**：`sessions` 只出会话（跨项目按时间倒序），
+ * `project` 只出项目（按组内最新会话排序）。以前 `/sessions` 第一步弹项目列表，
+ * 「sessions 出项目」正是同一种词不达意；两层的搜索也各搜自己的字段。
  *
  * ⚠ 不设任何别名（中文、旧英文都不设）：一个命令只有一种写法。
  * 历史教训：中文别名依赖分词（`/菜单` 少打一个字就落到 unknown）；旧英文名别名让
@@ -12,7 +16,8 @@
  */
 export type Command =
   | { name: "new"; path?: string }
-  | { name: "sessions"; keyword?: string; scope?: "all" }
+  | { name: "sessions"; keyword?: string }
+  | { name: "project"; keyword?: string }
   | { name: "switch"; target: string }
   | { name: "rename"; value?: string }
   | { name: "model" }
@@ -25,7 +30,7 @@ export type Command =
 
 export type Parsed = { kind: "command"; command: Command } | { kind: "text"; text: string };
 
-const CMDS = new Set(["new", "sessions", "switch", "rename", "model", "replay", "stop", "unbind", "help", "home"]);
+const CMDS = new Set(["new", "sessions", "project", "switch", "rename", "model", "replay", "stop", "unbind", "help", "home"]);
 
 export function parseInbound(text: string): Parsed {
   const t = text.trim();
@@ -39,14 +44,13 @@ export function parseInbound(text: string): Parsed {
   switch (head) {
     case "new":
       return { kind: "command", command: { name: "new", ...(rest ? { path: rest } : {}) } };
-    case "sessions": {
-      // 只有 all 是「跨项目视图」；曾经的 current 是个解析了却没人用的空参数（已删除），
-      // 现在 `/sessions current` 会当成关键词搜索，行为可预期。
-      const m = /^all\b\s*/i.exec(rest);
-      const scope = m ? ("all" as const) : undefined;
-      const keyword = m ? rest.slice(m[0].length).trim() : rest;
-      return { kind: "command", command: { name: "sessions", ...(keyword ? { keyword } : {}), ...(scope ? { scope } : {}) } };
-    }
+    case "sessions":
+      // 没有 scope 了：`/sessions` 本身就是「全部项目的最新会话」（默认按会话时间倒序）。
+      // 曾经的 `all` 参数与默认态完全等价，等于第二个写法，已删；`/sessions all`
+      // 现在按关键词搜「all」，行为可预期。
+      return { kind: "command", command: { name: "sessions", ...(rest ? { keyword: rest } : {}) } };
+    case "project":
+      return { kind: "command", command: { name: "project", ...(rest ? { keyword: rest } : {}) } };
     case "switch":
       return { kind: "command", command: { name: "switch", target: rest } };
     case "rename":
@@ -56,6 +60,6 @@ export function parseInbound(text: string): Parsed {
       // 不再有 view 参数：对话/完整两种渲染早就不存在了，多一种写法只是多一个坑
       return { kind: "command", command: { name: "replay" } };
     default:
-      return { kind: "command", command: { name: head as Exclude<Command["name"], "new" | "sessions" | "switch" | "rename" | "replay" | "unknown"> } };
+      return { kind: "command", command: { name: head as Exclude<Command["name"], "new" | "sessions" | "project" | "switch" | "rename" | "replay" | "unknown"> } };
   }
 }

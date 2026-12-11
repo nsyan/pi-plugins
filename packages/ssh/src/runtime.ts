@@ -39,6 +39,11 @@ export interface ConfirmUi {
    */
   confirmAction?(info: RemoteConfirmInfo): Promise<boolean>;
   secret?(title: string, prompt: string): Promise<string | undefined>;
+  /**
+   * 可中断的掩码输入。宿主把 tool 的 signal 传进来，用户点「停止」时立刻收尾，
+   * 而不是等一个永远不回来的终端按键。不提供时退回 secret()。
+   */
+  secretWithSignal?(title: string, prompt: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export interface RuntimeOptions {
@@ -443,7 +448,7 @@ function concrete(profile: HostProfile): HostProfile {
       }
       return { ...result, text: output.text, truncated: output.truncated, spillPath: output.spillPath };
     },
-    async sudo(input: { host?: string; command: string; reason?: string; ui?: ConfirmUi }) {
+    async sudo(input: { host?: string; command: string; reason?: string; ui?: ConfirmUi; signal?: AbortSignal }) {
       const file = hosts();
       const host = concrete(selectHost(file, input.host));
       if (policyOf(file).readonly) throw new PolicyDeniedError("只读模式拒绝 sudo。");
@@ -458,7 +463,8 @@ function concrete(profile: HostProfile): HostProfile {
         command: input.command,
         notes: ["以 root 执行（sudo -S）；密码走本地掩码输入，不进命令文本"],
       });
-      const password = await input.ui?.secret?.(`${host.name} 的 sudo 密码`, "密码不进入对话记录");
+      const askSecret = input.ui?.secretWithSignal ?? input.ui?.secret;
+      const password = await askSecret?.call(input.ui, `${host.name} 的 sudo 密码`, "密码不进入对话记录", input.signal);
       if (!password) throw new ConfirmRejectedError("没有拿到 sudo 密码，已停止。");
       appendAudit(auditPath, {
         host: host.name,

@@ -9,6 +9,10 @@
  *    判为过期丢弃（daemon 聋掉）。不配置即用默认 30 分钟。
  * dedup 用 SDK 默认（内存 12h）+ 我们的落盘 DedupeStore 双层（daemon 重启后靠磁盘层兜底）。
  * chatQueue/batch 关闭：保持「1 条消息 = 1 轮 prompt」的 followUp 语义，不做碎句合并。
+ *
+ * ⚠ includeRawEvent 必须开：列表卡的搜索框走 form 提交，`form_value`（用户输入）
+ * 被 SDK 的 normalizeCardAction **丢掉**，只能从 evt.raw.action.form_value 取。
+ * 关了它 → 搜索框点了没反应（且有 12h 去重，连报错都看不到）。
  */
 import { createLarkChannel, type LarkChannel, type LarkChannelOptions, LoggerLevel } from "@larksuiteoapi/node-sdk";
 
@@ -33,6 +37,8 @@ export function createTransport(opts: TransportOptions): LarkChannel {
     // on stuck DNS / proxy / NAT paths”），而 daemon 要等 connect() 返回才继续，
     // 结果是进程看起来活着、实际一条事件也没接。
     handshakeTimeoutMs: 15_000,
+    // 表单（卡片搜索框）的 form_value 只在 raw 事件里，归一化后会被 SDK 丢弃
+    includeRawEvent: true,
     safety: {
       // 关队列：保证「1 条消息 = 1 轮 prompt」的 followUp 语义（也意味着 batch 配置不生效）
       chatQueue: { enabled: false },

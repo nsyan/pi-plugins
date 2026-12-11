@@ -16,6 +16,7 @@ import { describeHosts } from "./src/prompt.js";
 import { createRuntime } from "./src/runtime.js";
 import { confirmRemoteAction } from "./src/ui/confirm.js";
 import { handleSshCommand, type PanelDeps } from "./src/ui/panel.js";
+import { readSecret } from "./src/ui/secret.js";
 
 const runtime = createRuntime();
 
@@ -28,41 +29,6 @@ function failure(error: unknown) {
   return text(message, { error: message }, true);
 }
 
-async function readSecret(
-  ctx: { ui: { confirm: (title: string, message: string) => Promise<boolean>; input: (title: string, placeholder?: string) => Promise<string | undefined>; onTerminalInput?: (handler: (data: string) => { consume?: boolean } | undefined) => () => void; setStatus?: (key: string, value: string | undefined) => void } },
-  title: string,
-  prompt: string,
-): Promise<string | undefined> {
-  if (!ctx.ui.onTerminalInput || !ctx.ui.setStatus) {
-    const accepted = await ctx.ui.confirm(title, "当前界面不能掩码。密码会明文输入，并且只进本次调用，不写入命令。继续？");
-    if (!accepted) return undefined;
-    return ctx.ui.input(prompt, title);
-  }
-  const setStatus = ctx.ui.setStatus.bind(ctx.ui);
-  setStatus("ssh-secret", prompt);
-  return new Promise((resolve) => {
-    let value = "";
-    const off = ctx.ui.onTerminalInput!((data) => {
-      if (data === "\r" || data === "\n") {
-        off();
-        setStatus("ssh-secret", undefined);
-        resolve(value);
-        return { consume: true };
-      }
-      if (data === "\u0003" || data === "\u001b") {
-        off();
-        setStatus("ssh-secret", undefined);
-        resolve(undefined);
-        return { consume: true };
-      }
-      if (data === "\u007f" || data === "\b") value = value.slice(0, -1);
-      else value += data;
-      setStatus("ssh-secret", "*".repeat(value.length) || prompt);
-      return { consume: true };
-    });
-  });
-}
-
 /**
  * 把宿主的 ctx 适配成 runtime 的 ConfirmUi。
  * 结构化弹窗（Markdown：理由/分级/命令分块高亮）需要 ctx.mode，所以这里传整个 ctx 而不是 ctx.ui。
@@ -72,6 +38,8 @@ function confirmUiOf(ctx: any) {
     confirm: (title: string, message: string) => ctx.ui.confirm(title, message),
     confirmAction: (info: Parameters<typeof confirmRemoteAction>[1]) => confirmRemoteAction(ctx, info),
     secret: (title: string, prompt: string) => readSecret(ctx, title, prompt),
+    // 面板里的掩码输入也要能被打断，否则同样会挂住
+    secretWithSignal: (title: string, prompt: string, signal?: AbortSignal) => readSecret(ctx, title, prompt, signal),
   };
 }
 
@@ -312,11 +280,12 @@ export default function sshExtension(pi: ExtensionAPI) {
       host: Type.Optional(Type.String({ description: "主机名" })),
       reason: Type.Optional(Type.String({ description: "生产主机的破坏性命令必填" })),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       try {
         const result = await runtime.sudo({
           ...params,
           ui: confirmUiOf(ctx),
+          signal,
         });
         return text(`退出码 ${result.exitCode}\n${result.text}`, { exitCode: result.exitCode });
       } catch (error) {
@@ -458,9 +427,12 @@ export default function sshExtension(pi: ExtensionAPI) {
       choice: Type.Optional(Type.Union([Type.Literal("overwrite"), Type.Literal("rename"), Type.Literal("skip")])),
       acceptNewHostKey: Type.Optional(Type.Boolean()),
     }),
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // 点「停止」时 signal 会 abort。每一步都看一眼，别让已经作废的流程接着弹框、接着写盘。
+      const aborted = () => signal?.aborted === true;
       const accepted = await ctx.ui.confirm("保存主机", `${params.user}@${params.host}`);
       if (!accepted) return text("已跳过", { saved: false });
+      if (aborted()) return text("已停止，未保存", { saved: false });
       const current = loadHosts();
       const choice = params.choice ?? (current.hosts[params.name] ? undefined : "rename");
       if (!choice) return text("同名主机已存在。choice 需要是 overwrite、rename 或 skip。", { saved: false });
@@ -470,8 +442,8 @@ export default function sshExtension(pi: ExtensionAPI) {
       let wroteSecret = false;
       let profile = candidate;
       if (!params.privateKeyPath) {
-        const password = await readSecret(ctx, "登录密码", "密码不进入对话记录");
-        if (!password) return text("没有密码，未保存", { saved: false });
+        const password = await readSecret(ctx, "登录密码", "密码不进入对话记录", signal);
+        if (!password) return text(aborted() ? "已停止，未保存" : "没有密码，未保存", { saved: false });
         putSecret(defaultSecretsPath(), saved.name, password);
         wroteSecret = true;
         profile = { ...candidate, auth: { ...candidate.auth, secretRef: `file:${defaultSecretsPath()}#${saved.name}` } };
@@ -480,6 +452,10 @@ export default function sshExtension(pi: ExtensionAPI) {
         const tested = params.acceptNewHostKey === true
           ? await runtime.testProfile(profile, true)
           : await testProfileWithTofu(profile, ctx.ui);
+        if (aborted()) {
+          if (wroteSecret) deleteSecret(defaultSecretsPath(), saved.name);
+          return text("已停止，未保存", { saved: false });
+        }
         saved.file.hosts[saved.name] = profile;
         saveHosts(defaultConfigPath(), saved.file);
         return text(`已保存 ${saved.name}，${tested.auth} ${tested.fingerprint} ${tested.latencyMs}ms`, { saved: true, name: saved.name, ...tested });
@@ -497,7 +473,6 @@ export default function sshExtension(pi: ExtensionAPI) {
     confirmUi: (ctx: any) => confirmUiOf(ctx),
     readSecret,
   };
-
   pi.registerCommand("ssh", {
     description: "SSH 主机管理面板：查看、测试、切换、新增、编辑、策略与审计",
     async handler(args, ctx) {

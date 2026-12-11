@@ -106,6 +106,20 @@ function lintCard(card: any): string[] {
       if (!Array.isArray(n.behaviors) || n.behaviors.length === 0) errs.push("interactive_container.behaviors 必填");
       if (!Array.isArray(n.elements) || n.elements.length === 0) errs.push("interactive_container 缺 elements");
     }
+    if (n.tag === "form") {
+      // 表单容器（列表卡搜索框）：name 必填、必须内含一个提交按钮，否则回调数据发不出来
+      if (!n.name) errs.push("form 缺 name");
+      if (!Array.isArray(n.elements) || n.elements.length === 0) errs.push("form 缺 elements");
+      if (nodes(n, "button").filter((b: any) => b.form_action_type === "submit").length === 0) errs.push("form 内缺 form_action_type=submit 的按钮");
+    }
+    if (n.tag === "input") {
+      if (!n.name) errs.push("input 缺 name（表单提交靠它标识字段）");
+      // input.name = q:<kind>:<scope>:<nonce>：kind/scope 供 runtime 兜底路由，nonce 绕开 12h 回调去重
+      if (!/^q:(projects|sessions):[^:]*:\d+$/.test(n.name ?? "")) errs.push(`input.name 不符合 q:<kind>:<scope>:<nonce>：${n.name}`);
+      if (n.placeholder && n.placeholder.tag !== "plain_text") errs.push("input.placeholder 必须是 plain_text");
+      if (n.default_value !== undefined && typeof n.default_value !== "string") errs.push("input.default_value 必须是 string");
+      if (n.max_length !== undefined && (n.max_length < 1 || n.max_length > 1000)) errs.push(`input.max_length 超范围：${n.max_length}`);
+    }
     if (n.tag === "select_static") {
       if (!Array.isArray(n.behaviors) || n.behaviors.length === 0) errs.push("select_static.behaviors 必填");
       const opts = n.options ?? [];
@@ -221,7 +235,6 @@ test("首页卡未绑定：只说一次未绑定（标签不给，副标题不�
 test("项目列表卡：行 = 整行进入项目 + 行内「进入」按钮，无 select_static", () => {
   const card: any = buildProjectListCard({
     rows: [
-      { value: "p:__all__", name: "全部项目的最新会话", meta: "按最近活跃排序", bound: false },
       { value: "p:/Users/sny/pi-plugins", name: "pi-plugins", meta: "最近 今天 14:06", bound: true },
       { value: "p:/Users/sny/other", name: "other", meta: "最近 12-05 09:12", bound: false },
     ],
@@ -246,7 +259,7 @@ test("项目列表卡：行 = 整行进入项目 + 行内「进入」按钮，�
     assert.equal(r.elements[0].columns[0].width, "weighted");
     assert.equal(r.elements[0].columns[1].width, "auto");
     // 整行点击 = 进入该项目
-    assert.equal(r.behaviors[0].value.a, "sessions_project");
+    assert.equal(r.behaviors[0].value.a, "project_enter");
     // 紧凑行：12px 字 + 4px 上下内边距（用户要求行矮一点、字小一点）
     assert.equal(nodes(r, "markdown")[0].text_size, "notation");
     assert.equal(r.padding, "4px 12px 4px 12px");
@@ -265,14 +278,26 @@ test("项目列表卡：行 = 整行进入项目 + 行内「进入」按钮，�
   assert.equal(enterBtn.type, "default", "「进入」不用亮蓝 primary，灰描边足够");
   assert.equal(enterBtn.icon, undefined, "行内按钮不带图标（图标会把按钮撑高、加宽）");
   assert.equal(enterBtn.text.content, "进入");
-  assert.equal(enterBtn.behaviors[0].value.a, "sessions_project");
+  assert.equal(enterBtn.behaviors[0].value.a, "project_enter");
 
-  // 翻页走 sessions_projects（不是会话级 sessions_page）
+  // 搜索框：form + input + 提交按钮（只搜项目名/路径）
+  const forms = nodes(card, "form");
+  assert.equal(forms.length, 1, "项目卡顶部一行搜索框");
+  const input = nodes(forms[0], "input")[0];
+  assert.match(input.name, /^q:projects:all:\d+$/, "项目搜索的作用域固定 all");
+  assert.equal(input.placeholder.content, "搜索项目名 / 路径");
+  assert.equal(input.default_value, "", "没搜过时输入框为空");
+  const submit = nodes(forms[0], "button")[0];
+  assert.equal(submit.text.content, "搜索");
+  assert.equal(submit.form_action_type, "submit", "表单内按钮必须靠 form_action_type 提交");
+  assert.equal(val(submit).a, "project_search");
+
+  // 翻页走 project_page（不是会话级 sessions_page）
   const next = nodes(card, "button").find((b: any) => b.text.content === "下一页");
-  assert.deepEqual(val(next), { a: "sessions_projects", page: 1, kw: "" });
+  assert.deepEqual(val(next), { a: "project_page", page: 1, kw: "" });
 });
 
-test("项目列表卡：带关键词时 kw 必须随行带到会话列表（回归：以前点进去搜索就丢了）", () => {
+test("项目列表卡：带关键词时行/返回都带 kw，输入框回填，附「清除搜索」", () => {
   const card: any = buildProjectListCard({
     rows: [{ value: "p:/w/a", name: "a", meta: "最近 今天 10:20", bound: false }],
     page: 0,
@@ -281,23 +306,38 @@ test("项目列表卡：带关键词时 kw 必须随行带到会话列表（回�
     keyword: "部署",
   });
   assertClean(card, "项目列表卡(关键词)");
-  // 提示词只写关键词本身，不再解释「点进去看命中会话」
+  // 提示词只写关键词本身
   const notes = card.body.elements.filter((e: any) => e.tag === "div" && e.text?.tag === "plain_text").map((e: any) => e.text.content);
   assert.deepEqual(notes, ["关键词「部署」"], `提示只留关键词：${notes.join("|")}`);
-  // 整行回调与「进入」按钮都带 kw
+  assert.equal(card.header.subtitle.content, "1 个项目（已过滤）");
+  // 输入框回填：整卡 patch 会重建 input，不回填的话用户刚输的字就没了
+  assert.equal(nodes(card, "input")[0].default_value, "部署");
+  // 整行回调与「进入」按钮都带 kw（点进去再「返回项目」时过滤条件不丢）
   const r = nodes(card, "interactive_container")[0];
-  assert.equal(r.behaviors[0].value.a, "sessions_project");
+  assert.equal(r.behaviors[0].value.a, "project_enter");
   assert.equal(r.behaviors[0].value.kw, "部署");
   assert.equal(nodes(r, "button")[0].behaviors[0].value.kw, "部署");
-  // 无关键词时不带空 kw（避免 url/值噪音）
+  // 有搜索才有「清除搜索」：一键回全量，不用让用户手动删字
+  const clear = nodes(card, "button").find((b: any) => b.text.content === "清除搜索");
+  assert.deepEqual(val(clear), { a: "project_page", page: 0, kw: "" });
+  // 无关键词时不带空 kw（避免 url/值噪音），也没有「清除搜索」
   const plain: any = buildProjectListCard({ rows: [{ value: "p:/w/a", name: "a", meta: "1", bound: false }], page: 0, pages: 1, totalProjects: 1 });
   assert.equal(nodes(plain, "interactive_container")[0].behaviors[0].value.kw, undefined);
+  assert.equal(nodes(plain, "button").some((b: any) => b.text.content === "清除搜索"), false);
+});
+
+test("项目列表卡：命中 0 条时卡内给说明（不发空卡，也不丢搜索框）", () => {
+  const card: any = buildProjectListCard({ rows: [], page: 0, pages: 1, totalProjects: 0, keyword: "zzz" });
+  assertClean(card, "项目列表卡(空命中)");
+  const notes = card.body.elements.filter((e: any) => e.tag === "div" && e.text?.tag === "plain_text").map((e: any) => e.text.content);
+  assert.ok(notes.some((t: string) => /没有项目名或路径含「zzz」/.test(t)), `空命中说明缺失：${notes.join("|")}`);
+  assert.equal(nodes(card, "input").length, 1, "空命中也要留输入框，方便改词重搜");
 });
 
 test("会话列表卡：行 = 整行回放 + 行内「继续」，带「返回项目」", () => {
   const card: any = buildResumeCard({
     projectLabel: "pi-plugins",
-    projectValue: "p:/Users/sny/pi-plugins",
+    cwd: "/Users/sny/pi-plugins",
     rows: [row(), row({ id: "s2", path: "/p/s2.jsonl", title: "ssh 发布回归清单", meta: "12-05 · 3295 条 · 2 分支" }), row({ id: "s3", path: "/p/s3.jsonl", title: "db 方言重构", meta: "12-04 · 412 条", bound: true })],
     page: 0,
     pages: 2,
@@ -344,21 +384,28 @@ test("会话列表卡：行 = 整行回放 + 行内「继续」，带「返回�
   assert.equal(nodes(rows[0], "button")[0].icon, undefined);
   assert.equal(nodes(rows[0], "button")[0].behaviors[0].value.a, "open");
 
+  // 搜索框：作用域跟着 cwd 走（单项目就在这个项目里搜）
+  const form = nodes(card, "form")[0];
+  const input = nodes(form, "input")[0];
+  assert.match(input.name, /^q:sessions:[A-Za-z0-9_-]+:\d+$/, "会话搜索的 scope = base64url(cwd)");
+  assert.equal(input.placeholder.content, "搜索本项目会话名 / 首条消息");
+  assert.deepEqual(val(nodes(form, "button")[0]), { a: "sessions_search", cwd: "/Users/sny/pi-plugins" });
+
   // 翻页按钮带回当前项目，避免翻页跳回别的项目
   const next = nodes(card, "button").find((b: any) => b.text.content === "下一页");
-  assert.deepEqual(val(next), { a: "sessions_page", page: 1, kw: "", cwd: "p:/Users/sny/pi-plugins" });
-  // 回上一级
+  assert.deepEqual(val(next), { a: "sessions_page", page: 1, kw: "", cwd: "/Users/sny/pi-plugins" });
+  // 回上一级（项目列表）
   const back = nodes(card, "button").find((b: any) => b.text.content === "返回项目");
-  assert.deepEqual(val(back), { a: "sessions_projects", page: 0, kw: "" });
+  assert.deepEqual(val(back), { a: "project_page", page: 0, kw: "" });
   assert.equal(card.header.text_tag_list[0].text.content, "绑定中：db 方言重构");
 });
 
 test("会话列表卡：单项目单页时只留「返回项目」，无翻页按钮", () => {
-  const card: any = buildResumeCard({ projectLabel: "pi-plugins", projectValue: "p:/x", rows: [row()], page: 0, pages: 1 });
+  const card: any = buildResumeCard({ projectLabel: "pi-plugins", cwd: "/x", rows: [row()], page: 0, pages: 1 });
   assertClean(card, "会话列表卡(单页)");
   assert.equal(nodes(card, "select_static").length, 0);
   const labels = nodes(card, "button").map((b: any) => b.text.content);
-  assert.deepEqual(labels, ["继续", "返回项目"]);
+  assert.deepEqual(labels, ["搜索", "继续", "返回项目"]);
 });
 
 test("/help 卡：纯文字命令清单，与 /home 首页卡分开", () => {
@@ -603,10 +650,10 @@ test("首页卡：带项目列表时，项目行可直接点进", () => {
   assertClean(card, "首页卡+项目");
   assert.equal(nodes(card, "overflow").length, 0, "首页不再有折叠菜单");
   assert.equal(nodes(card, "button").length >= 4, true, "两行动作按钮都画出来");
-  // 项目行：整行回调 sessions_project
+  // 项目行：整行回调 project_enter（项目只从 /project 这一层进）
   const rows = nodes(card, "interactive_container");
   assert.equal(rows.length, 2);
-  assert.equal(val(rows[0]).a, "sessions_project");
+  assert.equal(val(rows[0]).a, "project_enter");
   assert.match(JSON.stringify(card), /共 43 个/);
 });
 
@@ -622,7 +669,7 @@ test("组件数上限：满页列表卡不得超过飞书 200 组件（回归：
     bound: false,
   });
   const n = LIST_PAGE_SIZE;
-  const full: any = buildResumeCard({ projectLabel: "zt_gacydmx", projectValue: "p:/w", rows: Array.from({ length: n }, (_, i) => row(i)), page: 0, pages: 12, bindingName: "x" });
+  const full: any = buildResumeCard({ projectLabel: "zt_gacydmx", cwd: "/w", rows: Array.from({ length: n }, (_, i) => row(i)), page: 0, pages: 12, bindingName: "x" });
   assert.ok(countCardComponents(full) <= CARD_MAX_COMPONENTS, `满页会话卡 ${countCardComponents(full)} 组件 > ${CARD_MAX_COMPONENTS}`);
   assertClean(full, "满页会话卡");
 
@@ -639,7 +686,7 @@ test("组件数上限：满页列表卡不得超过飞书 200 组件（回归：
 test("溢出保护：行数传多了也会被截到预算内（绝不发一张飞书必拒的卡）", () => {
   // 行按钮不再带图标后每行 7 个组件，25 行不再超限；40 行（280+ 组件）才能再次触达预算
   const row = (i: number) => ({ id: `s${i}`, path: `/p/s${i}.jsonl`, title: `会话 ${i}`, meta: "今天 · 7 条", bound: false });
-  const over: any = trimToComponentBudget(buildResumeCard({ projectLabel: "x", projectValue: "p:/w", rows: Array.from({ length: 40 }, (_, i) => row(i)), page: 0, pages: 20 }));
+  const over: any = trimToComponentBudget(buildResumeCard({ projectLabel: "x", cwd: "/w", rows: Array.from({ length: 40 }, (_, i) => row(i)), page: 0, pages: 20 }));
   assert.ok(countCardComponents(over) <= CARD_MAX_COMPONENTS, `截断后仍超限：${countCardComponents(over)}`);
   assertClean(over, "截断后的会话卡");
   // 只整行删，不删半行：剩下的都是完整 interactive_container

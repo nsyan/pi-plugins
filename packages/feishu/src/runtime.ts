@@ -17,10 +17,10 @@ import {
   LINK_NOTICE_SLEEP_WAKE_WINDOW_MS,
   LINK_NOTICE_TICK_MS,
   LIST_PAGE_SIZE,
-  MIRROR_ACTIVE_MS,
   MIRROR_TICK_MS,
   REPLAY_PAGE_BUDGET_BYTES,
   REPLAY_PAGE_MAX_ITEMS,
+  REPLAY_PAGE_MAX_ROWS,
   STREAM_BODY_BUDGET_BYTES,
 } from "./core/constants.js";
 import { CardQueue, type QueuedCard } from "./core/card-queue.js";
@@ -29,11 +29,11 @@ import { PendingSendStore } from "./core/pending-send.js";
 import { loadConfig, saveConfig, type FeishuConfig } from "./core/config.js";
 import { DedupeStore } from "./core/dedupe.js";
 import { DialogManager } from "./core/dialogs.js";
-import { countPages, encodeCursor, decodeCursor, getPage } from "./core/paging.js";
+import { countPages, encodeCursor, decodeCursor, getPage, splitOversizedItems } from "./core/paging.js";
 import { BindState, Policy } from "./core/policy.js";
 import { loadBindState, saveBindState } from "./core/bind-code.js";
 import { buildReplayDoc, findImageTokens, type ReplayItem } from "./core/replay.js";
-import { displayName, groupByProject, listByCwd, parseSearchQuery, parseSessionFile, scanSessions, searchIndex, type IndexEntry, type ScanCache } from "./core/session-index.js";
+import { decodeScope, displayName, filterProjects, listByCwd, orderedProjects, parseSearchQuery, parseSessionFile, scanSessions, searchIndex, type IndexEntry, type ScanCache } from "./core/session-index.js";
 import { SessionMirror } from "./core/session-mirror.js";
 import { truncateBytes } from "./core/text.js";
 import { createTransport } from "./feishu/transport.js";
@@ -315,7 +315,7 @@ export class FeishuRuntime {
         saveConfig(this.#cfg, join(this.#paths.configDir, "config.json"));
         this.#policy = new Policy(this.#cfg);
         this.#rebuildIndex();
-        await this.#channel.send(msg.chatId, { markdown: `✅ 绑定成功。owner：你（\`${msg.senderId.slice(0, 10)}…\`）。\n已启用会话索引：${this.#index.length} 个会话 · ${groupByProject(this.#index).size} 个项目。` });
+        await this.#channel.send(msg.chatId, { markdown: `✅ 绑定成功。owner：你（\`${msg.senderId.slice(0, 10)}…\`）。\n已启用会话索引：${this.#index.length} 个会话 · ${orderedProjects(this.#index).length} 个项目。` });
       } else {
         await this.#channel.send(msg.chatId, { text: `❌ ${r.reason}` });
       }
@@ -367,7 +367,11 @@ export class FeishuRuntime {
         return void (await reply({ card: buildCard({ title: "会话已创建", subtitle: "绑定到本单聊", markdown: `项目：\`${basename(cwd)}\`\n已新建会话并绑定到本单聊，直接发消息即可。`, buttons: [{ text: "切换模型", action: "model" }, { text: "/help", action: "help" }] }) }));
       }
       case "sessions":
-        return void (await this.#showSessionsList(msg, cmd.keyword, cmd.scope));
+        // 纯会话列表：跨项目、按会话时间倒序，卡上有搜索框（只搜会话名/首条消息）
+        return void (await this.#showSessions(chatId, cmd.keyword, undefined, 0, { replyTo: msg.messageId }));
+      case "project":
+        // 纯项目列表：按组内最新会话排序，卡上有搜索框（只搜项目名/路径）
+        return void (await this.#showProjects(chatId, cmd.keyword, 0, { replyTo: msg.messageId }));
       case "switch":
         return void (await this.#switch(msg, cmd.target));
       case "rename": {
@@ -872,6 +876,17 @@ export class FeishuRuntime {
     }
     if (!this.#policy.checkCardCallback(op)) return;
     const chatId = evt.chatId;
+    // 列表卡搜索框（form 提交）：用户输入只在 raw.action.form_value 里。
+    // 走 behaviors 的 a 也会带上 cwd/pkw（翻页/范围），但值以 form_value 为准。
+    const submit = this.#readSearchSubmit(evt);
+    if (submit) {
+      if (submit.kind === "projects") {
+        await this.#showProjects(chatId, submit.text || undefined, 0, { patchTo: evt.messageId });
+      } else {
+        await this.#showSessions(chatId, submit.text || undefined, submit.cwd, 0, { patchTo: evt.messageId, pkw: value.pkw || undefined });
+      }
+      return;
+    }
     switch (a) {
       case "overflow_menu": {
         // 折叠按钮组的选项值形如 "cmd:rename" 这种 cmd:<命令名>
@@ -922,21 +937,24 @@ export class FeishuRuntime {
         await this.#replayTo(chatId, { cursor: value.cur || undefined, sid: value.sid, path: value.path || undefined, last: String(value.last ?? "") === "1" }, undefined, evt.messageId);
         return;
       case "sessions_page": {
-        // 第 2 级翻页：cwd 形如 p:<cwd> | p:__all__（__all__ = 跨项目最新会话视图）
-        const picked = String(value.cwd ?? "");
-        await this.#showSessions(chatId, value.kw || undefined, picked || "p:__all__", Number(value.page ?? 0), undefined, evt.messageId);
+        // 会话列表翻页：cwd 空串 = 跨项目视图（/sessions 默认），否则是单项目
+        await this.#showSessions(chatId, value.kw || undefined, String(value.cwd ?? "") || undefined, Number(value.page ?? 0), {
+          patchTo: evt.messageId,
+          // 项目关键词跟着翻页走：否则翻一页再「返回项目」，过滤条件就丢了
+          pkw: value.pkw || undefined,
+        });
         return;
       }
-      case "sessions_projects": {
-        // 第 1 级：项目列表（翻页 / 从第 2 级返回）
-        await this.#showProjects(chatId, value.kw || undefined, Number(value.page ?? 0), undefined, evt.messageId);
+      case "project_page": {
+        // 项目列表翻页 / 搜索 / 清除搜索 / 从会话列表「返回项目」
+        await this.#showProjects(chatId, value.kw || undefined, Number(value.page ?? 0), { patchTo: evt.messageId });
         return;
       }
-      case "sessions_project": {
-        // 项目行点击 / 行内「进入」：值形如 p:<cwd> 或 p:__all__
+      case "project_enter": {
+        // 项目行点击 / 行内「进入」：值形如 p:<cwd>；项目搜索词只用于“返回项目”还原
         const picked = String(value.cwd ?? "");
         if (!picked.startsWith("p:")) return;
-        await this.#showSessions(chatId, value.kw || undefined, picked, 0, undefined, evt.messageId);
+        await this.#showSessions(chatId, undefined, picked.slice(2), 0, { patchTo: evt.messageId, pkw: value.kw || undefined });
         return;
       }
       case "model_pick": {
@@ -1021,15 +1039,14 @@ export class FeishuRuntime {
 
   /**
    * 首页卡（/home）：当前会话状态 + 快捷入口 + 最近 5 个项目。
-   * 把项目直接铺在下面：一步进项目，不用先点「会话列表」。
-   * 项目多时只放前 5 个（卡片组件预算），其余走「会话列表」分页。
+   * 把项目直接铺在下面：一步进项目，不用先点「项目列表」。
+   * 项目多时只放前 5 个（卡片组件预算），其余走「项目列表」分页。
    */
   async #showHomeCard(chatId: string, replyTo?: string, patchTo?: string): Promise<void> {
     this.#refreshIndex();
-    const projects = groupByProject(this.#index);
-    const ordered = [...projects.entries()].sort((a, b) => (b[1][0]?.modified ?? "").localeCompare(a[1][0]?.modified ?? ""));
+    const projects = orderedProjects(this.#index);
     const boundProject = this.#bindings.get(chatId)?.cwd;
-    const rows: ProjectRow[] = ordered.slice(0, 5).map(([dir, list]) => ({
+    const rows: ProjectRow[] = projects.slice(0, 5).map(([dir, list]) => ({
       value: `p:${dir}`,
       name: basename(dir) || dir,
       meta: list[0] ? this.#dayLabel(list[0].modified) : "",
@@ -1037,7 +1054,9 @@ export class FeishuRuntime {
     }));
     const messageId = await this.#sendOrPatch(
       chatId,
-      { card: buildHomeCard(this.#homeState(chatId), { rows, total: projects.size }) },
+      // ⚠ 这里传的是**卡片本体**，包 `{card}` 是 #sendOrPatch 的事。
+      // 再套一层就会发成 `{card:{card:…}}`，飞书 400：200621 parse card json err（首页完全没反应）
+      buildHomeCard(this.#homeState(chatId), { rows, total: projects.length }),
       { patchTo, replyTo },
     );
     if (messageId) this.#rememberHomeCard(messageId);
@@ -1103,14 +1122,22 @@ export class FeishuRuntime {
   }
 
   /**
-   * 会话列表入口（/sessions）：默认先出「项目列表」。
-   * 带关键词时：**直接进跨项目的会话命中列表**（以前是把关键词丢给项目列表、项目却不过滤，
-   * 用户看到「关键词 部署」却什么也没搜出来——真 bug）。
+   * 搜索框提交取词。
+   *
+   * 为什么不能只看 action.value：form 提交的 `form_value`（用户真正输入的字）被 SDK 的
+   * normalizeCardAction 丢了，只能读 `evt.raw.action.form_value`（transport 里开了 includeRawEvent）。
+   * input.name 形如 `q:<kind>:<scope>:<nonce>`，kind/scope 让客户端忽略 behaviors 时也能路由。
    */
-  async #showSessionsList(msg: NormalizedMessage, keyword?: string, scope?: "all"): Promise<void> {
-    this.#refreshIndex();
-    if (scope === "all" || keyword) return void (await this.#showSessions(msg.chatId, keyword, "p:__all__", 0, msg.messageId));
-    await this.#showProjects(msg.chatId, undefined, 0, msg.messageId);
+  #readSearchSubmit(evt: CardActionEvent): { kind: "projects" | "sessions"; cwd?: string; text: string } | undefined {
+    const formValue = (evt as any).raw?.action?.form_value as Record<string, unknown> | undefined;
+    if (!formValue) return undefined;
+    for (const [name, v] of Object.entries(formValue)) {
+      const m = /^q:(projects|sessions):([^:]*)/.exec(String(name));
+      if (!m) continue;
+      const kind = m[1] as "projects" | "sessions";
+      return { kind, cwd: kind === "sessions" ? decodeScope(m[2]) : undefined, text: String(v ?? "").trim() };
+    }
+    return undefined;
   }
 
   /** 「今天 14:06」/「12-05」——列表行的日期部分 */
@@ -1141,11 +1168,6 @@ export class FeishuRuntime {
   }
 
   /**
-   * 第 1 级：项目列表（每页 LIST_PAGE_SIZE 行）。
-   * 排序 = 「有活跃会话的项目优先」：按该项目内最新会话的 mtime 倒序（groupByProject 已按此排好每组内部）。
-   * 不用 select_static 装项目：本机实测 46 个项目，第三方实现约 50 个选项即失败。
-   */
-  /**
    * 发卡或**就地刷新**：翻页/进入/返回这类“同一张卡换个内容”的动作都用 patch 原卡。
    *
    * 为什么不用发新消息：飞书客户端**没有“滚到底部”的 API**，新消息落在一屏之外时
@@ -1154,6 +1176,12 @@ export class FeishuRuntime {
    * patch 失败（卡太旧/被删）时退回发新消息，不能因为一个 patch 丢掉结果。
    */
   async #sendOrPatch(chatId: string, card: object, opts: { patchTo?: string; replyTo?: string }): Promise<string | undefined> {
+    // 护栏：卡被多套了一层 `{card}` 时飞书直接 400（200621 parse card json err），
+    // 命令看上去就“没任何反应”。别静默失败，也别把请求打出去。
+    if ((card as any)?.card && !(card as any).schema) {
+      this.#log("card payload nested twice ({card:{card}}): 已自动拆一层，请查调用方");
+      card = (card as any).card;
+    }
     if (opts.patchTo) {
       try {
         await this.#channel.updateCard(opts.patchTo, card);
@@ -1166,84 +1194,64 @@ export class FeishuRuntime {
     return (sent as any)?.messageId;
   }
 
-  async #showProjects(chatId: string, kw: string | undefined, page: number, replyTo?: string, patchTo?: string): Promise<void> {
+  /**
+   * 项目列表（/project）：**独立的一层**，不再挂在一级会话列表下面。
+   * 排序 = 项目内最新会话的 mtime 倒序（orderedProjects 已排好）。
+   * 搜索只搜项目名/路径（filterProjects）——组内会话名不参与命中，那是 /sessions 的字段。
+   * 不用 select_static 装项目：本机实测 46 个项目，第三方实现约 50 个选项即失败。
+   */
+  async #showProjects(chatId: string, kw: string | undefined, page: number, opts: { replyTo?: string; patchTo?: string } = {}): Promise<void> {
     // 进入列表先刷新索引：项目卡/会话卡都是就地 patch，拿的是旧索引就会一直显示旧名字
     // （pi-web 改名后“从项目进到会话列表还是旧名”就是这么来的）
     this.#refreshIndex();
-    const pageSize = LIST_PAGE_SIZE;
-    const projects = groupByProject(this.#index);
-    // 有活跃会话的项目优先：每组 list 已按 mtime 倒序，取首条比较
-    const ordered = [...projects.entries()].sort((a, b) => (b[1][0]?.modified ?? "").localeCompare(a[1][0]?.modified ?? ""));
-    const binding = this.#bindings.get(chatId);
-    const current = binding?.sessionPath;
-    const boundProject = binding?.cwd;
-
-    // 关键词过滤项目：项目名 / 项目路径 / 组内会话名与首条消息命中任一即保留。
-    // （`/sessions 关键词` 现在直接走跨项目会话列表，这里保留是因为项目卡翻页/返回也会带 kw。）
-    const k = kw?.trim().toLowerCase();
-    const matched = k
-      ? ordered.filter(([dir, list]) => {
-          if (dir.toLowerCase().includes(k)) return true;
-          return list.some((e) => e.name?.toLowerCase().includes(k) || e.firstMessage?.toLowerCase().includes(k));
-        })
-      : ordered;
-
-    const allRows: ProjectRow[] = matched.map(([dir, list]) => {
-      const last = list[0];
-      return {
-        value: `p:${dir}`,
-        name: basename(dir) || dir,
-        meta: last ? this.#dayLabel(last.modified) : "",
-        bound: dir === boundProject,
-      };
-    });
-    // 不再置顶一行「全部项目的最新会话」：项目列表本来就是按最近活跃排的，
-    // 再垫一行虚拟“项目”等于凭空多一层；跨项目视图仍有 `/sessions all` 与关键词搜索。
-    const rows = allRows;
-    const pages = Math.max(1, Math.ceil(rows.length / pageSize));
-    const slice = rows.slice(page * pageSize, page * pageSize + pageSize);
-
+    const boundProject = this.#bindings.get(chatId)?.cwd;
+    const matched = filterProjects(orderedProjects(this.#index), kw);
+    const rows: ProjectRow[] = matched.map(([dir, list]) => ({
+      value: `p:${dir}`,
+      name: basename(dir) || dir,
+      meta: list[0] ? this.#dayLabel(list[0].modified) : "",
+      bound: dir === boundProject,
+    }));
+    const pages = Math.max(1, Math.ceil(rows.length / LIST_PAGE_SIZE));
+    const slice = rows.slice(page * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE + LIST_PAGE_SIZE);
     await this.#sendOrPatch(
       chatId,
       trimToComponentBudget(buildProjectListCard({
         rows: slice,
         page,
         pages,
-        totalProjects: allRows.length,
+        totalProjects: rows.length,
         keyword: kw,
         bindingName: this.#bindingLabel(chatId),
       })),
-      { patchTo, replyTo },
+      opts,
     );
   }
 
-  /** 第 2 级：某项目（或「全部项目的最新会话」）的会话列表 */
-  async #showSessions(chatId: string, kw: string | undefined, projectValue: string, page: number, replyTo?: string, patchTo?: string): Promise<void> {
+  /**
+   * 会话列表：`/sessions` 默认是**跨项目**视图（按会话时间倒序）；从 /project 进来则框在单项目内。
+   * 搜索只搜会话名 / 首条消息（searchIndex），作用域 = 当前列表范围：
+   * 单项目里搜就在这个项目里搜，跨项目视图里搜就是全项目搜。
+   * 命中 0 条不再发一条文本（那样会把搜索框弄丢）：卡里换成一行说明 + 输入框保位。
+   */
+  async #showSessions(
+    chatId: string,
+    kw: string | undefined,
+    cwd: string | undefined,
+    page: number,
+    opts: { replyTo?: string; patchTo?: string; pkw?: string } = {},
+  ): Promise<void> {
     // 会话名/时间都来自索引：点「进入」是就地 patch，不刷新就会把改名前的旧标题留在卡上
     this.#refreshIndex();
-    const isAll = projectValue === "p:__all__";
-    const cwd = isAll ? undefined : projectValue.replace(/^p:/, "");
-    const all = isAll ? this.#index : cwd ? listByCwd(this.#index, cwd) : this.#index;
+    const all = cwd ? listByCwd(this.#index, cwd) : this.#index;
     const q = kw ? parseSearchQuery(kw) : undefined;
     const hits = q ? searchIndex(all, q).map((h) => h.entry) : all;
-    if (kw && hits.length === 0) {
-      // 命中 0 条时不要给一张空卡：直接说清搜了哪些字段、去哪看全部。
-      return void (await this.#channel.send(
-        chatId,
-        { text: `没搜到「${kw}」。\n\n搜索只查索引字段（会话名 / 首条消息 / 项目路径），不含对话全文。\n可用语法：\n\`@name 风险\` 只搜会话名 · \`@path pi-plugins\` 只搜项目路径 · \`@first 白名单\` 只搜首条消息\n多个词是 AND（\`部署 回归\` = 两个词都要命中）。` },
-        replyTo ? { replyTo } : undefined,
-      ));
-    }
     // 会话列表固定 LIST_PAGE_SIZE 行/页：一屏看完，剩下的翻页
-    const pageSize = LIST_PAGE_SIZE;
-    const slice = hits.slice(page * pageSize, page * pageSize + pageSize);
-    const binding = this.#bindings.get(chatId);
-    const current = binding?.sessionPath;
-    const projectLabel = isAll ? "全部项目的最新会话" : basename(cwd ?? "") || "当前项目";
+    const slice = hits.slice(page * LIST_PAGE_SIZE, page * LIST_PAGE_SIZE + LIST_PAGE_SIZE);
+    const current = this.#bindings.get(chatId)?.sessionPath;
 
-    // 单行紧凑模式：只留「序号 + 标题 + 时间」。条数/分支/压缩数不进列表——
+    // 单行紧凑模式：只留「标题 + 时间」。条数/分支/压缩数不进列表——
     // 要细节点进历史看。不做时间分段（今天/昨天/本周），时间已经在每行 meta 里。
-    //
     const rows: ResumeRow[] = slice.map((e) => ({
       id: e.id,
       path: e.path,
@@ -1252,26 +1260,29 @@ export class FeishuRuntime {
       meta: [
         this.#dayLabel(e.modified),
         // 不再写「绑定中」：行右侧已经有这个标签，meta 里再写一遍就是同一句话说两遍
-        isAll ? basename(e.cwd) : "",
+        // 项目名只在跨项目视图里显示（单项目列表里每行都一样，纯噪音）
+        cwd ? "" : basename(e.cwd),
       ]
         .filter(Boolean)
         .join(" · "),
       bound: e.path === current,
     }));
-    const pages = Math.max(1, Math.ceil(hits.length / pageSize));
+    const pages = Math.max(1, Math.ceil(hits.length / LIST_PAGE_SIZE));
+    const projectLabel = cwd ? basename(cwd) || "当前项目" : "全部项目的最新会话";
 
     await this.#sendOrPatch(
       chatId,
       trimToComponentBudget(buildResumeCard({
-        projectLabel: kw ? `${projectLabel} · 关键词 ${kw}` : projectLabel,
-        projectValue,
+        projectLabel,
+        cwd,
         rows,
         page,
         pages,
         keyword: kw,
+        pkw: opts.pkw,
         bindingName: this.#bindingLabel(chatId),
       })),
-      { patchTo, replyTo },
+      { patchTo: opts.patchTo, replyTo: opts.replyTo },
     );
   }
 
@@ -1373,15 +1384,18 @@ export class FeishuRuntime {
     // 所以先把每张图换成 image_key（同图只传一次，磁盘缓存跨重启）。
     const imagesByHash = new Map<string, { data: string; mimeType: string }>();
     for (const it of items) if (it.image) imagesByHash.set(it.image.hash, { data: it.image.data, mimeType: it.image.mimeType });
-    const po = { budgetBytes: REPLAY_PAGE_BUDGET_BYTES, maxItems: REPLAY_PAGE_MAX_ITEMS };
-    const total = countPages(items, po);
-    let cursor = opts.last ? this.#cursorOfLastPage(items, po) : opts.cursor;
+    const po = { budgetBytes: REPLAY_PAGE_BUDGET_BYTES, maxItems: REPLAY_PAGE_MAX_ITEMS, maxRows: REPLAY_PAGE_MAX_ROWS };
+    // 单条超一页的长回答先拆成多段（带「续」）：不拆就只能截断丢内容，
+    // 拆了之后「最后一页」才是真正的最新一小段（一页一屏，飞书不折叠）
+    const paged = splitOversizedItems(items, po.budgetBytes, po.maxRows);
+    const total = countPages(paged, po);
+    let cursor = opts.last ? this.#cursorOfLastPage(paged, po) : opts.cursor;
     if (total === 0) {
       await this.#channel.send(chatId, { text: "（空会话）" }, replyTo ? { replyTo } : undefined);
       return undefined;
     }
-    const page = getPage(items, cursor, po);
-    const pageNo = this.#pageNoOf(items, cursor, po);
+    const page = getPage(paged, cursor, po);
+    const pageNo = this.#pageNoOf(paged, cursor, po);
     // 只上传本页用到的图（整页都传会白烧配额）
     let pageText = page.text;
     const tokens = findImageTokens(pageText);
@@ -1393,8 +1407,8 @@ export class FeishuRuntime {
     // 微信式气泡：user 右侧蓝底，Pi 左侧通栏。超长页装不下时退回平铺 markdown。
     // 气泡里的图片占位符逐条替换（ImageKeyCache 按 hash 缓存，不会重复上传）。
     const start = decodeCursor(cursor);
-    const end = page.nextCursor ? decodeCursor(page.nextCursor) : items.length;
-    const pieces: ReplayPiece[] = items.slice(start, end).map((it, i) => ({ kind: it.kind, markdown: page.pieces[i] }));
+    const end = page.nextCursor ? decodeCursor(page.nextCursor) : paged.length;
+    const pieces: ReplayPiece[] = paged.slice(start, end).map((it, i) => ({ kind: it.kind, markdown: page.pieces[i] }));
     if (tokens.length) {
       for (const p of pieces) p.markdown = await this.#resolveImages(p.markdown, findImageTokens(p.markdown), imagesByHash);
     }
@@ -1403,7 +1417,7 @@ export class FeishuRuntime {
     // 底部同时放返回列表与额外动作（接管等）。
     const nav: Button[] = [];
     // 第 2 页的上一页 cursor 是 undefined（第 1 页从 0 开始）：不能用 prev!==undefined 判断，否则第 2 页回不去第 1 页
-    const prev = this.#cursorOfPage(items, pageNo - 2, po);
+    const prev = this.#cursorOfPage(paged, pageNo - 2, po);
     if (pageNo > 1) nav.push({ text: "上一页", action: "replay", args: { sid: opts.sid ?? "", path, cur: prev ?? "" } });
     // 回上一级（该项目的会话列表）；没有 cwd 时退回项目列表
     const cwd = entry?.cwd;
@@ -1411,8 +1425,8 @@ export class FeishuRuntime {
     if (page.hasNext) bottom.push({ text: "下一页", action: "replay", args: { sid: opts.sid ?? "", path, cur: page.nextCursor ?? "" } });
     bottom.push(
       cwd
-        ? { text: "返回列表", action: "sessions_page", args: { cwd: `p:${cwd}`, page: 0, kw: "" } }
-        : { text: "返回项目", action: "sessions_projects", args: { page: 0, kw: "" } },
+        ? { text: "返回列表", action: "sessions_page", args: { cwd, page: 0, kw: "" } }
+        : { text: "返回项目", action: "project_page", args: { page: 0, kw: "" } },
     );
     // 翻页走 patch：卡上附带的状态（占用提示/接管按钮）必须跟到新页，否则翻一页就丢（实际踩过）
     const carried = patchTo ? this.#replayExtras.get(patchTo) : undefined;
@@ -1470,11 +1484,8 @@ export class FeishuRuntime {
         } catch {}
         const decision = this.#mirror.reconcile(chatId, binding.sessionPath, { hostedStreaming, fpCheck, stat });
         if (decision.action !== "render") continue;
-        // mtime 很新鲜 = 那边还在输出；静默后补的终态显示最后更新时间
-        const active = stat !== undefined && this.#now() - stat.mtimeMs < MIRROR_ACTIVE_MS;
-        const hhmm = stat !== undefined ? (() => { const d = new Date(stat.mtimeMs); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; })() : "";
-        const hint = active ? "外部输出中…（只读镜像；发消息即接管）" : `外部会话已更新 ${hhmm}（只读镜像；发消息即接管）`;
-        void this.#replayTo(chatId, { last: true }, undefined, decision.cardMessageId, { hint })
+        // mtime 很新鲜 = 那边还在输出；不额外提示：卡上只留「第 n / m 页」（用户定案：去掉「只读镜像」那行小字）
+        void this.#replayTo(chatId, { last: true }, undefined, decision.cardMessageId)
           .then((messageId) => {
             if (messageId) this.#mirror.markCard(chatId, messageId);
           })

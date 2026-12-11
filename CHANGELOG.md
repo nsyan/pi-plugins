@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+> 暂无未发布改动。
+
+## [ssh 0.1.101] - 2026-12-11
+
+### Fixed（packages/ssh）—— RPC/web 下掩码输入永久卡死（两次事故判据修正）
+
+- 「能否掩码」的判据从「`onTerminalInput` 是否存在」改为 `ctx.mode === "tui"`：RPC/web 模式下该方法照样存在但返回 no-op 退订函数（回调永不触发），旧判据导致 `ssh_host_save` 写密码时 Promise 永不 resolve，卡死在「正在运行」，点停止也只中止 agent、那个 Promise 没人收，最后只能杀 pi-web；非真终端一律退回「明文输入需确认 + input」
+- 掩码输入加 AbortSignal 出口：回车、Esc/Ctrl-C、点「停止」（abort）走同一条出口，关监听、清状态、resolve 一次，不再等一个永远不回来的终端按键
+- `ssh_sudo` 把 tool signal 传入 sudo 流程；`ssh_host_save` 每步检查中止，中途停止时删除已写入的密码文件，作废流程不再接着弹框、接着写盘
+
+### Changed（packages/ssh）
+
+- `readSecret` 从 index.ts 抽成 `src/ui/secret.ts`（事故注记随代码走，新增 8 条单测）；`ConfirmUi` 新增 `secretWithSignal`，不提供时退回 `secret`
+- 修「持续有输出时不会被 timeoutMs 杀掉」用例偶发失败（发布被 it 挡过一次）：根因是 macOS 对刚写出的新可执行文件首次 exec 有签名校验开销，实测 p50≈55ms 但负载下尖刺到 269ms，60ms 空闲预算必然误杀；预算放宽到 800ms、每 100ms 一拍 × 12 拍，总时长 1.2s 仍大于预算，对旧「总时长」实现的判别力不变（同款竞态的「stderr 有输出同样算进展」一并修）
+
+## [Unreleased]（feishu 待发，单独发布时并回上面）
+
 ### Added（packages/feishu）—— 所有回放卡都有「切换绑定」，占用不再算「冲突」
 
 - 看的是 A 会话、绑定的是 B → 回放卡底部给「切换绑定」一键切过去；目标会话被终端 pi / pi-web 占用中也照样能切（自动带 force 强制接管）。心智模型：一个单聊绑定一个会话，切换 = 换写者；会话文件同一时刻只有一个活跃写者，那边下次写入前会走同一套指纹 resync

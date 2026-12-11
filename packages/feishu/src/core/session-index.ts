@@ -2,9 +2,13 @@
  * 会话索引（纯数据）：扫描 ~/.pi/agent/sessions/ 目录树 → 轻量索引。
  * 只在启动时全量一次 + fs.watch 增量（§7.2.4）；回调路径禁止跑 listAll（4.3s > 3s 限制）。
  * 索引字段：id/cwd/name/mtime/fingerprint/messageCount/首条摘要/branchCount/compactionCount
- * 搜索只查索引字段（名称、首条摘要、项目路径），不做消息全文搜索（§7.2.4 定案）。
+ * 搜索只查索引字段，不做消息全文搜索（§7.2.4 定案），且**会话搜索与项目搜索彻底分开**：
+ *   - 会话搜索（searchIndex）：会话名 + 首条摘要，不碰项目路径；
+ *   - 项目搜索（filterProjects）：只认项目名 / 完整路径，不拿组内会话名凑命中。
+ * 分层的理由：`/sessions` 搜出项目、`/project` 搜出会话，都是「搜的不是你要的那一层」。
  * 本模块不 import pi 运行时——只读 JSONL 文本，为将来抽 MCP server 保留零依赖边界。
  */
+import { Buffer } from "node:buffer";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { SessionFingerprint } from "./constants.js";
@@ -177,32 +181,32 @@ export function scanSessions(sessionsRoot: string, cache?: ScanCache): IndexEntr
 export interface SearchHit {
   entry: IndexEntry;
   /** 命中字段 */
-  field: "name" | "firstMessage" | "cwd";
+  field: "name" | "firstMessage";
 }
 
 /** 搜索查询的解析结果：多个词 AND，可选字段限定。 */
 export interface SearchQuery {
   /** 全部词（小写），必须都命中同一个字段才算命中（AND） */
   terms: string[];
-  /** 只看这些字段；缺省 = name + firstMessage + cwd */
-  fields?: Array<"name" | "firstMessage" | "cwd">;
+  /** 只看这些字段；缺省 = name + firstMessage */
+  fields?: Array<"name" | "firstMessage">;
 }
 
 /**
  * 解析搜索表达式：
- *   `部署 回归`        → 两个词 AND
- *   `@name 风险`       → 只在会话名里搜
- *   `@path pi-plugins` → 只在项目路径里搜
- *   `@first 白名单`    → 只在首条消息里搜
+ *   `部署 回归`    → 两个词 AND
+ *   `@name 风险`   → 只在会话名里搜
+ *   `@first 白名单` → 只在首条消息里搜
+ * 没有 `@path`：项目路径属于「项目」那一层（/project），会话搜索不再跨界。
  * 解析不了的 `@xxx` 当普通词处理（不静默丢词）。
  */
 export function parseSearchQuery(raw: string): SearchQuery {
   const q: SearchQuery = { terms: [] };
   for (const tok of raw.trim().split(/\s+/).filter(Boolean)) {
     const low = tok.toLowerCase();
-    const m = /^@(name|first|path):?(.*)$/i.exec(tok);
+    const m = /^@(name|first):?(.*)$/i.exec(tok);
     if (m) {
-      const field = m[1].toLowerCase() === "name" ? "name" : m[1].toLowerCase() === "path" ? "cwd" : "firstMessage";
+      const field = m[1].toLowerCase() === "name" ? "name" : "firstMessage";
       q.fields = q.fields ?? [];
       if (!q.fields.includes(field)) q.fields.push(field);
       if (m[2]) q.terms.push(m[2].toLowerCase());
@@ -215,9 +219,9 @@ export function parseSearchQuery(raw: string): SearchQuery {
 
 /** 单条是否命中：所有词都要在**同一个**字段里出现（避免「部署」在名字、「回归」在首条也凑成命中）。 */
 function matchEntry(entry: IndexEntry, q: SearchQuery): SearchHit | undefined {
-  const fields = q.fields ?? (["name", "firstMessage", "cwd"] as const);
+  const fields = q.fields ?? (["name", "firstMessage"] as const);
   for (const f of fields) {
-    const v = (f === "name" ? entry.name ?? "" : f === "cwd" ? entry.cwd : entry.firstMessage).toLowerCase();
+    const v = (f === "name" ? entry.name ?? "" : entry.firstMessage).toLowerCase();
     if (!v) continue;
     if (q.terms.every((t) => v.includes(t))) return { entry, field: f };
   }
@@ -237,7 +241,7 @@ export function searchIndex(entries: IndexEntry[], keyword: string | SearchQuery
   return hits;
 }
 
-/** 按 cwd 分组（项目列表卡片） */
+/** 按 cwd 分组（项目列表卡片）；组内按 mtime 倒序 */
 export function groupByProject(entries: IndexEntry[]): Map<string, IndexEntry[]> {
   const m = new Map<string, IndexEntry[]>();
   for (const e of entries) {
@@ -247,6 +251,49 @@ export function groupByProject(entries: IndexEntry[]): Map<string, IndexEntry[]>
   }
   for (const list of m.values()) list.sort((a, b) => (b.modified ?? "").localeCompare(a.modified ?? ""));
   return m;
+}
+
+/**
+ * 项目列表的排序 + 过滤（两张卡共用，避免 runtime 里两份排序逻辑漂移）。
+ * 顺序 = 组内最新会话的 mtime 倒序：「刚动过的项目」排最前，用户 90% 要的就是它。
+ */
+export function orderedProjects(entries: IndexEntry[]): Array<[string, IndexEntry[]]> {
+  return [...groupByProject(entries).entries()].sort((a, b) => (b[1][0]?.modified ?? "").localeCompare(a[1][0]?.modified ?? ""));
+}
+
+/**
+ * 搜索作用域编码：跨项目 = "all"，否则 base64url(cwd)。
+ * 只用于卡片 form 里 input.name 的后半段（`q:sessions:<scope>:<nonce>`）：
+ * 表单提交回调只回 form_value，不带 card 状态，cwd 必须跟输入框的 name 走。
+ * base64url：路径里有 `/`、空格、中文，直接拼进 name 会出界/转义风险。
+ */
+export function encodeScope(cwd?: string): string {
+  return cwd ? Buffer.from(cwd, "utf8").toString("base64url") : "all";
+}
+
+/** encodeScope 的反向："all" → undefined（跨项目） */
+export function decodeScope(scope: string): string | undefined {
+  if (!scope || scope === "all") return undefined;
+  try {
+    const s = Buffer.from(scope, "base64url").toString("utf8");
+    return s || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 项目搜索（项目列表卡 / 卡上搜索框）：只在**项目名 / 完整路径**里匹配，多词 AND。
+ * 刻意不搜组内会话名与首条消息：那会让「搜项目」搜出根本没同名的项目，词不达意
+ * （/sessions 的会话搜索负责那一层）。
+ * 项目名是路径的 basename，所以匹配 cwd 已经覆盖项目名与路径两种写法。
+ */
+export function filterProjects(ordered: Array<[string, IndexEntry[]]>, kw: string | undefined): Array<[string, IndexEntry[]]> {
+  const terms = (kw ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return ordered;
+  return ordered.filter(([dir]) => {
+    const low = dir.toLowerCase();
+    return terms.every((t) => low.includes(t));
+  });
 }
 
 /**

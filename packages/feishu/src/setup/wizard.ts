@@ -326,7 +326,8 @@ async function showDone(ctx: WizardCtx, deps: WizardDeps): Promise<void> {
     "",
     "在飞书里直接发消息就是对话。常用命令：",
     "/new [路径]  新建会话     /sessions  会话列表",
-    "/replay     只读回放     /model     切模型",
+    "/project    项目列表     /replay    只读回放",
+    "/model      切模型       /stop      停止生成",
     "/stop       停止生成     /unbind    解除绑定",
   ];
   ctx.ui.setWidget?.("feishu-done", lines);

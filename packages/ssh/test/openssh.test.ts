@@ -116,14 +116,17 @@ describe("openssh 空闲超时", () => {
   }
 
   it("持续有输出时不会被 timeoutMs 杀掉", async () => {
-    // 200ms 里每 20ms 一行，timeoutMs 只给 60ms。旧实现（总时长）会在 60ms 掐断。
+    // 1.2s 里每 100ms 一行，timeoutMs 只给 800ms。旧实现（总时长）会在 800ms 掐断。
+    // 预算必须远大于 spawn 延迟尾部：macOS 对「刚写出来的新可执行文件」首次 exec 有
+    // 签名校验开销，实测 p50≈55ms 但负载下尖刺到 269ms（曾用 60ms 预算、30% 误杀；
+    // 200ms 仍被尾刺击中），故给 800ms ≈ 3 倍余量；总时长 1.2s > 800ms 保判别力。
     await withFakeSsh(
-      'i=0; while [ "$i" -lt 10 ]; do echo "tick $i"; i=$((i+1)); sleep 0.02; done; exit 0',
+      'i=0; while [ "$i" -lt 12 ]; do echo "tick $i"; i=$((i+1)); sleep 0.1; done; exit 0',
       async () => {
-        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 60 });
+        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 800 });
         assert.equal(result.exitCode, 0);
         assert.equal(result.timeoutReason, undefined);
-        assert.equal(result.stdout.includes("tick 9"), true);
+        assert.equal(result.stdout.includes("tick 11"), true);
       },
     );
   });
@@ -142,13 +145,14 @@ describe("openssh 空闲超时", () => {
   });
 
   it("stderr 有输出同样算进展", async () => {
+    // 与上一条同款：60ms 预算曾被 spawn 延迟尾刺（新可执行文件首次 exec）误杀，同步放宽。
     await withFakeSsh(
-      'i=0; while [ "$i" -lt 10 ]; do echo "warn $i" >&2; i=$((i+1)); sleep 0.02; done; exit 0',
+      'i=0; while [ "$i" -lt 12 ]; do echo "warn $i" >&2; i=$((i+1)); sleep 0.1; done; exit 0',
       async () => {
-        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 60 });
+        const result = await execOpenSsh(profile(), { command: "whatever", timeoutMs: 800 });
         assert.equal(result.exitCode, 0);
         assert.equal(result.timeoutReason, undefined);
-        assert.equal(result.stderr.includes("warn 9"), true);
+        assert.equal(result.stderr.includes("warn 11"), true);
       },
     );
   });

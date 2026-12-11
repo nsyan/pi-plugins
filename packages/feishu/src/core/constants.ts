@@ -73,8 +73,14 @@ export const FINGERPRINT_QUIET_MS = 3000;
 /** 会话索引 fs.watch 防抖（§7.2.4）。pi-web 同款做法。 */
 export const INDEX_DEBOUNCE_MS = 2000;
 
-/** 回放每页字节预算（§7.2.5）。卡片 30KB 上限下的保守值；「第 n 页」仅为位置提示。 */
-export const REPLAY_PAGE_BUDGET_BYTES = 28 * 1024;
+/**
+ * 回放每页**行数**预算：一页 ≈ 一屏。
+ * 飞书客户端对超屏的消息会折起来——只露顶部 + 一个「展开」按钮，
+ * 于是「进入会话默认看最新一页」形同虚设：用户看到的是当页顶部，最新那句藏在折叠下面。
+ * 插件侧唯一可控的就是把一页压到一屏内（历史事故：28KB/页 一次 6100 字，整卡被折）。
+ * 26 行 ≈ 一屏减去卡头/按钮/页码后剩下的正文高度（44 列/行；页内多条之间还有空行）。
+ */
+export const REPLAY_PAGE_MAX_ROWS = 26;
 
 /**
  * 单张卡片可用的 markdown 表格数：飞书硬限 5 个 table/卡（富文本组件内 4 个）。
@@ -83,11 +89,14 @@ export const REPLAY_PAGE_BUDGET_BYTES = 28 * 1024;
  */
 export const REPLAY_PAGE_MAX_TABLES = 4;
 
+/** 回放每页字节预算：只是**防卡被拒**的硬上限（飞书单卡 30KB），不是页面大小依据（大小看行数）。 */
+export const REPLAY_PAGE_BUDGET_BYTES = 8 * 1024;
+
 /**
- * 每页条数上限：字节预算（28KB）一页远超一屏，长会话要滚很久；
- * 限到约一屏（10 条）配合顶部「上一页/下一页」才是自然的阅读动线（用户定案）。
+ * 每页条数上限：配合 26 行预算守住「一页一屏」。短问短答能放 6 条，
+ * 长回答由分页器按行数拆成多页（带「续」）。
  */
-export const REPLAY_PAGE_MAX_ITEMS = 10;
+export const REPLAY_PAGE_MAX_ITEMS = 6;
 
 // ---- 外部会话实时镜像（方案 A：轮询 stat + 节流 patch） ----
 

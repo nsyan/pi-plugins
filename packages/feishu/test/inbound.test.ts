@@ -15,14 +15,16 @@ test("/new 可带路径；路径支持 ~ 与空格", () => {
   assert.deepEqual(parseInbound("/new ~/a b"), { kind: "command", command: { name: "new", path: "~/a b" } });
 });
 
-test("/sessions：scope 与关键词解析；关键词直出命中列表", () => {
+test("/sessions 与 /project：纯会话 / 纯项目，各只有一个可选关键词，不再有 scope", () => {
   assert.deepEqual((parseInbound("/sessions") as any).command, { name: "sessions" });
-  assert.deepEqual((parseInbound("/sessions all") as any).command, { name: "sessions", scope: "all" });
   assert.deepEqual((parseInbound("/sessions deploy") as any).command, { name: "sessions", keyword: "deploy" });
-  assert.deepEqual(parseInbound("/sessions all 回归 清单"), { kind: "command", command: { name: "sessions", keyword: "回归 清单", scope: "all" } });
-  // current 不再是 scope（那个参数从来没人用），会被当成关键词
-  assert.deepEqual((parseInbound("/sessions current") as any).command, { name: "sessions", keyword: "current" });
+  // `all` 参数已删（默认态就是「全部项目的最新会话」）：现在按关键词搜 all，行为可预期
+  assert.deepEqual((parseInbound("/sessions all") as any).command, { name: "sessions", keyword: "all" });
+  assert.deepEqual((parseInbound("/project") as any).command, { name: "project" });
+  assert.deepEqual((parseInbound("/project pi-plugins") as any).command, { name: "project", keyword: "pi-plugins" });
+  assert.deepEqual(parseInbound("/PROJECT 部署 回归"), { kind: "command", command: { name: "project", keyword: "部署 回归" } });
   assert.deepEqual(parseInbound("/sessionscurrently"), { kind: "command", command: { name: "unknown", raw: "/sessionscurrently" } });
+  assert.deepEqual(parseInbound("/projects"), { kind: "command", command: { name: "unknown", raw: "/projects" } });
 });
 
 test("不留任何兜底：旧命令名一律报未知命令", () => {

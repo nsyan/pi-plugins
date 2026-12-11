@@ -40,6 +40,30 @@ export interface ReplayItem {
   text: string;
   /** image：待上传的图片数据 */
   image?: ReplayImage;
+  /** 条目时间（ms）：渲染成标签后的 `10月1日 18:09`；会话文件里缺时间就没有 */
+  ts?: number;
+  /** 超长条目被拆开的后续片段（标签带「续」）：只有分页器会产生 */
+  cont?: boolean;
+}
+
+/**
+ * 时间戳格式：`10月1日 18:09`（本地时区，不带年份——回放里跨度通常就几天）。
+ * 用户定案：`👤 我` / `🤖 Pi` 后面跟这个，回答「这句是什么时候说的」。
+ */
+export function formatStamp(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 会话条目的 timestamp（ISO 字符串 / 毫秒数）→ ms；无法解析就 undefined（不显示时间） */
+function toMs(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string") {
+    const t = Date.parse(v);
+    if (Number.isFinite(t)) return t;
+  }
+  return undefined;
 }
 
 /** 图片占位符：`__pi_img_<hash>__`，pi 层上传后替换成 `![图片](img_key)`。
@@ -78,9 +102,10 @@ export function buildReplayDoc(input: {
     if (hidden.has(e.id)) continue;
     const msg = e.message ?? {};
     const parts: any[] = Array.isArray(msg.content) ? msg.content : [];
+    const ts = toMs(e.timestamp);
     if (msg.role === "user") {
       const text = partsText(parts.filter((p: any) => p.type !== "image"));
-      if (text) items.push({ kind: "user", id: e.id, text });
+      if (text) items.push({ kind: "user", id: e.id, text, ts });
       // 用户附带的图片：每张一个 image 项（正文为空时也不会丢）
       for (const [i, p] of parts.filter((p: any) => p.type === "image").entries()) {
         const img = toReplayImage(p);
@@ -89,10 +114,10 @@ export function buildReplayDoc(input: {
     } else if (msg.role === "assistant") {
       // 只取 text：thinking part 一律丢弃（不渲染、也不留字段）
       const text = partsText(parts.filter((p: any) => p.type === "text"));
-      if (text) items.push({ kind: "assistant", id: e.id, text });
+      if (text) items.push({ kind: "assistant", id: e.id, text, ts });
       // 模型报错（额度超限/限流/鉴权）：会话文件里有 errorMessage，但 content 是空的。
       // 不显示它就等于把失败抹成「这一轮什么也没发生」——历史里也该看得见。
-      else if (msg.errorMessage) items.push({ kind: "assistant", id: e.id, text: `⚠️ 模型没有返回内容：${String(msg.errorMessage)}` });
+      else if (msg.errorMessage) items.push({ kind: "assistant", id: e.id, text: `⚠️ 模型没有返回内容：${String(msg.errorMessage)}`, ts });
     }
     // toolCall / toolResult：属于「过程调用」，一律不显示（不产生 item）
   }
@@ -128,8 +153,10 @@ export function renderItemMarkdown(item: ReplayItem): string {
     // 纯占位符（不带 ![]()）：替换时唯一地换成 ![图片](img_key)
     return imageToken(item.image?.hash ?? "");
   }
-  if (item.kind === "user") return `**👤 我**\n${item.text}`;
-  return `**🤖 Pi**\n${item.text}`;
+  const label = item.kind === "user" ? "👤 我" : "🤖 Pi";
+  const cont = item.cont ? "（续）" : "";
+  const stamp = item.ts === undefined ? "" : ` <font color='grey'>${formatStamp(item.ts)}</font>`;
+  return `**${label}**${cont}${stamp}\n${item.text}`;
 }
 
 /**

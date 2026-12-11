@@ -5,11 +5,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   bucketOf,
+  decodeScope,
   decodeSessionDir,
   displayName,
+  encodeScope,
+  filterProjects,
   groupByProject,
   groupByTime,
   listByCwd,
+  orderedProjects,
+  parseSearchQuery,
   parseSessionFile,
   scanSessions,
   searchIndex,
@@ -97,7 +102,7 @@ test("scanSessions：不存在的根目录返回空数组", () => {
   assert.deepEqual(scanSessions("/nonexistent/dir/xyz"), []);
 });
 
-test("searchIndex：按名称/首条/路径命中，优先级 name > firstMessage > cwd", () => {
+test("searchIndex：只搜会话名 + 首条消息，项目路径不参与（那是 /project 的字段）", () => {
   const mk = (over: any) => ({ id: "s", path: "/p", cwd: "/w/proj", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, ...over });
   const entries = [
     mk({ id: "a", name: "deploy 修复", firstMessage: "无关", cwd: "/w/x" }),
@@ -106,7 +111,8 @@ test("searchIndex：按名称/首条/路径命中，优先级 name > firstMessag
     mk({ id: "d", name: "别的", firstMessage: "别的", cwd: "/w/z" }),
   ];
   const hits = searchIndex(entries, "DEPLOY");
-  assert.deepEqual(hits.map((h) => [h.entry.id, h.field]), [["a", "name"], ["b", "firstMessage"], ["c", "cwd"]]);
+  // c 的 cwd 里虽然有 deploy，但会话搜索不再看项目路径 → 不命中（搜项目请用 /project）
+  assert.deepEqual(hits.map((h) => [h.entry.id, h.field]), [["a", "name"], ["b", "firstMessage"]]);
   assert.deepEqual(searchIndex(entries, "  "), []);
 });
 
@@ -204,8 +210,43 @@ test("parseSearchQuery + searchIndex：多词 AND、字段限定", () => {
   assert.deepEqual(searchIndex(entries, "部署 回归").map((h) => h.entry.id), ["a", "b"]);
   // 字段限定
   assert.deepEqual(searchIndex(entries, "@name 部署").map((h) => h.entry.id), ["a", "c"]);
-  assert.deepEqual(searchIndex(entries, "@path pi-plugins").map((h) => h.entry.id), ["d"]);
+  // @path 已不是字段：整串当普通词（项目路径属于 /project 那一层）
+  assert.deepEqual(searchIndex(entries, "@path pi-plugins"), []);
   assert.deepEqual(searchIndex(entries, "@first 回归").map((h) => h.entry.id), ["b", "c"], "c 的首条消息也含「回归」");
   // 空查询 → 返回空
   assert.deepEqual(searchIndex(entries, "   "), []);
+});
+
+test("orderedProjects + filterProjects：按组内最新会话排序，只按项目名/路径过滤", () => {
+  const mk = (id: string, cwd: string, modified: string, first: string) => ({ id, path: `/p/${id}`, cwd, messageCount: 1, firstMessage: first, fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, modified });
+  const entries = [
+    mk("a1", "/w/pi-plugins", "2026-12-01T00:00:00Z", "部署回归"),
+    mk("a2", "/w/pi-plugins", "2026-12-09T00:00:00Z", "另一条"),
+    mk("b1", "/w/other", "2026-12-05T00:00:00Z", "看看回放"),
+  ];
+  const ordered = orderedProjects(entries);
+  assert.deepEqual(ordered.map(([dir]) => dir), ["/w/pi-plugins", "/w/other"], "按组内最新会话倒序");
+
+  // 项目名 / 路径命中
+  assert.deepEqual(filterProjects(ordered, "pi-plugins").map(([dir]) => dir), ["/w/pi-plugins"]);
+  assert.deepEqual(filterProjects(ordered, "/w/other").map(([dir]) => dir), ["/w/other"]);
+  // 多词 AND
+  assert.deepEqual(filterProjects(ordered, "w pi").map(([dir]) => dir), ["/w/pi-plugins"]);
+  assert.deepEqual(filterProjects(ordered, "pi other"), []);
+  // 组内会话名/首条消息不参与：这正是「搜项目却搜出会话」那个词不达意的坑
+  assert.deepEqual(filterProjects(ordered, "部署回归"), []);
+  // 空关键词 = 不过滤
+  assert.equal(filterProjects(ordered, undefined).length, 2);
+  assert.equal(filterProjects(ordered, "  ").length, 2);
+});
+
+test("encodeScope/decodeScope：跨项目 = all，否则 base64url 往返（路径含中文/空格也不能丢）", () => {
+  assert.equal(encodeScope(), "all");
+  assert.equal(encodeScope(""), "all");
+  assert.equal(decodeScope("all"), undefined);
+  const cwd = "/Users/sny/01_work/项目 A/pi-plugins";
+  const enc = encodeScope(cwd);
+  assert.match(enc, /^[A-Za-z0-9_-]+$/, "必须只含 base64url 字符（要塞进 input.name）");
+  assert.equal(decodeScope(enc), cwd);
+  assert.equal(decodeScope(""), undefined);
 });

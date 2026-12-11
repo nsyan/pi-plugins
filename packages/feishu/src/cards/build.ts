@@ -21,6 +21,7 @@ import {
   DIALOG_SELECT_MAX,
   DIALOG_SELECT_PAGE_SIZE,
 } from "../core/constants.js";
+import { encodeScope } from "../core/session-index.js";
 
 export type CardTone = "blue" | "wathet" | "turq" | "orange" | "red" | "green" | "grey";
 export type WidthMode = "default" | "compact" | "fill";
@@ -295,9 +296,8 @@ export function buildHelpCard(): object {
   // 还要用户先看组名再找命令；平铺后从上往下扫一遍就到底。
   const lines = [
     "`/new [路径]` 新建会话并绑定到这个单聊",
-    "`/sessions` 会话列表",
-    "`/sessions 关键词` 跨项目搜会话名 / 首条消息 / 项目路径",
-    "`/sessions all` 全部项目的最新会话",
+    "`/sessions` 会话列表（跨项目，按会话时间倒序；卡上可搜会话名 / 首条消息）",
+    "`/project` 项目列表（按最新会话排序；卡上可搜项目名 / 路径）",
     "`/switch 名称` 按名字切到某个会话",
     "`/rename 名称` 手动改名",
     "`/model` 切模型",
@@ -321,8 +321,8 @@ export function buildHomeCard(state?: HomeState, projects?: { rows: ProjectRow[]
   // 第一行有图标、第二行没有，两行按钮就不一样高（用户一眼就看出来了）。
   const buttons: Button[] = [
     { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary" },
-    // 这个按钮打开的就是「项目列表」那一级，叫「会话列表」名不副实
-    { text: "项目列表", action: "cmd", args: { name: "sessions" } },
+    // 项目列表走 /project：/sessions 现在是纯会话列表，项目只从这里进
+    { text: "项目列表", action: "cmd", args: { name: "project" } },
   ];
   return cardShell({
     title: "Pi 首页",
@@ -353,6 +353,58 @@ export function buildHomeCard(state?: HomeState, projects?: { rows: ProjectRow[]
  * 顶部保留「最近」虚拟项目（跨项目按 mtime 取前 N）：覆盖「接上刚才那条」的高频场景。
  */
 
+/**
+ * 搜索行（两张列表卡共用）：form 容器 + input + 提交按钮。
+ *
+ * 三个非显眼但必需的细节（全是踩过的坑）：
+ *  1. 输入框 name 形如 `q:<kind>:<scope>:<nonce>`：kind/scope 让 runtime 在
+ *     **拿不到 behaviors.value 时**也能从 form_value 的 key 认出“哪张卡、哪个范围”；
+ *     nonce 保证同一张卡重复提交时 SDK 的 12h 去重键不同（否则第二次搜静默无效）。
+ *  2. default_value = 上次的搜索词：整卡 patch 会重建输入框，不回填的话用户刚输的字就没了。
+ *  3. 提交按钮同时挂 behaviors.callback 与 form_action_type=submit（官方 form 文档的写法）：
+ *     正常情况走 behaviors 的 a 路由；客户端忽略 behaviors 时由 form_value 兜底。
+ */
+function searchForm(input: { key: string; placeholder: string; value?: string; action: string; args?: Record<string, string> }): object {
+  const seq = cbNonce();
+  const field = {
+    tag: "input",
+    name: `${input.key}:${seq}`,
+    placeholder: { tag: "plain_text", content: input.placeholder },
+    default_value: input.value ?? "",
+    width: "fill",
+    max_length: 40,
+  };
+  const submit = {
+    tag: "button",
+    name: `submit_${seq}`,
+    text: { tag: "plain_text", content: "搜索" },
+    type: "primary",
+    width: "default",
+    form_action_type: "submit",
+    behaviors: [{ type: "callback", value: { a: input.action, ...(input.args ?? {}), n: seq } }],
+  };
+  return {
+    tag: "form",
+    name: `form_${seq}`,
+    horizontal_spacing: "8px",
+    vertical_spacing: "8px",
+    elements: [
+      {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "8px",
+        vertical_align: "center",
+        columns: [column([field], { width: "weighted", weight: 1 }), column([submit], { width: "auto" })],
+      },
+    ],
+  };
+}
+
+/** 列表行的「清除搜索」：把关键词清空回到第 1 页全量（按钮形式，比让用户手动删字可靠） */
+function clearButton(action: string, args: Record<string, string> = {}): Button {
+  return { text: "清除搜索", action, args: { page: 0, ...args } };
+}
+
 export interface ProjectRow {
   /** p:<cwd>，直接作为回调值 */
   value: string;
@@ -369,6 +421,7 @@ export interface ProjectListCardInput {
   pages: number;
   /** 项目总数（纯项目数：列表里不再有「全部项目的最新会话」这类虚拟行） */
   totalProjects: number;
+  /** 项目搜索词（只搜项目名/路径）；行与「返回项目」都靠它还原 */
   keyword?: string;
   bindingName?: string;
 }
@@ -386,7 +439,8 @@ const ROW_STYLE = {
 
 /** 项目行：**单行紧凑布局**（项目名 + 摘要挤在同一行，右侧一个动作按钮），与会话行同构。
  *  以前是「标题一行 + 摘要一行」，一行两段文字在手机上很占高，一屏只能看四五个项目。
- *  kw 必须随行带下去：否则 `/sessions 关键词` 点进项目后搜索就丢了（曾经就是这样丢的）。 */
+ *  kw（项目搜索词）必须随行带下去：否则点进项目再「返回项目」时，过滤条件就丢了。
+ *  注意：项目搜索词**不传给会话列表**——两层各搜各的字段，会话列表有自己的搜索框。 */
 function projectRow(row: ProjectRow, kw?: string): object {
   const carried: Record<string, string> = kw ? { kw } : {};
   const style = row.bound ? ROW_STYLE.bound : ROW_STYLE.normal;
@@ -398,7 +452,7 @@ function projectRow(row: ProjectRow, kw?: string): object {
     corner_radius: "8px",
     padding: "4px 12px 4px 12px",
     margin: "0px 0px 4px 0px",
-    behaviors: [{ type: "callback", value: { a: "sessions_project", cwd: row.value, ...carried, n: cbNonce() } }],
+    behaviors: [{ type: "callback", value: { a: "project_enter", cwd: row.value, ...carried, n: cbNonce() } }],
     elements: [
       {
         tag: "column_set",
@@ -413,7 +467,7 @@ function projectRow(row: ProjectRow, kw?: string): object {
             // 「进入」不用 primary（亮蓝）也不用图标：列表里每个行都带按钮，蓝一片太抢眼，灰色描边足够。
             row.bound
               ? [toButton({ text: "绑定中", action: "noop", disabled: true, size: "small" }, "default")]
-              : [toButton({ text: "进入", action: "sessions_project", args: { cwd: row.value, ...carried }, size: "small" }, "default")],
+              : [toButton({ text: "进入", action: "project_enter", args: { cwd: row.value, ...carried }, size: "small" }, "default")],
             { width: "auto" },
           ),
         ],
@@ -423,19 +477,24 @@ function projectRow(row: ProjectRow, kw?: string): object {
 }
 
 export function buildProjectListCard(input: ProjectListCardInput): object {
-  const elements: object[] = [];
+  const elements: object[] = [searchForm({ key: "q:projects:all", placeholder: "搜索项目名 / 路径", value: input.keyword, action: "project_search" })];
   if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」`));
+  if (input.keyword && input.rows.length === 0) {
+    // 空结果也给一张能继续操作的卡（不发第二条消息）：说清搜了哪一层 + 指向会话语义
+    elements.push(noteText(`没有项目名或路径含「${input.keyword}」。项目搜索只看项目名/路径；找会话内容用 /sessions 关键词。`));
+  }
   elements.push(...input.rows.map((r) => projectRow(r, input.keyword)));
 
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
-  if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_projects", args: { page: input.page - 1, kw } });
-  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_projects", args: { page: input.page + 1, kw } });
+  if (input.page > 0) pageButtons.push({ text: "上一页", action: "project_page", args: { page: input.page - 1, kw } });
+  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "project_page", args: { page: input.page + 1, kw } });
+  if (input.keyword) pageButtons.push(clearButton("project_page", { kw: "" }));
   elements.push(...buttonGrid(pageButtons, 2));
 
   return cardShell({
     title: "项目列表",
-    subtitle: `${input.totalProjects} 个项目`,
+    subtitle: input.keyword ? `${input.totalProjects} 个项目（已过滤）` : `${input.totalProjects} 个项目`,
     tags: input.bindingName ? [{ text: `绑定中：${input.bindingName}`, color: "blue" }] : undefined,
     elements,
   });
@@ -452,12 +511,15 @@ export interface ResumeRow {
 export interface ResumeCardInput {
   /** header 副标题里的项目名 */
   projectLabel: string;
-  /** 该项目的 cwd（p:__all__ 表示跨项目的最新会话视图）；翻页与返回按钮原样带回 */
-  projectValue: string;
+  /** 该项目 cwd；缺省 = 跨项目视图（/sessions 默认），行内 meta 会带项目名 */
+  cwd?: string;
   rows: ResumeRow[];
   page: number;
   pages: number;
+  /** 会话搜索词（只搜会话名 / 首条消息），翻页原样带回 */
   keyword?: string;
+  /** 进项目前的项目搜索词：只用于「返回项目」还原那张过滤后的项目列表 */
+  pkw?: string;
   bindingName?: string;
 }
 
@@ -502,19 +564,36 @@ function resumeRow(row: ResumeRow): object {
 export function buildResumeCard(input: ResumeCardInput): object {
   // 不做时间分段：每页只有 LIST_PAGE_SIZE 行，分段头反而占掉行位、把列表切碎。
   // 时间已经在每行 meta 里（今天 10:34 / 12-09 10:52），顺序就是 mtime 倒序。
-  const elements: object[] = input.rows.map((r) => resumeRow(r));
+  const cwd = input.cwd ?? "";
+  const pkw = input.pkw ?? "";
+  const carried: Record<string, string> = { cwd, ...(pkw ? { pkw } : {}) };
+  const elements: object[] = [
+    searchForm({
+      key: `q:sessions:${encodeScope(cwd || undefined)}`,
+      placeholder: cwd ? "搜索本项目会话名 / 首条消息" : "搜索会话名 / 首条消息",
+      value: input.keyword,
+      action: "sessions_search",
+      args: carried,
+    }),
+  ];
+  if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」`));
+  if (input.keyword && input.rows.length === 0) {
+    elements.push(noteText(`没有会话名或首条消息含「${input.keyword}」。会话搜索不查项目路径（项目用 /project）。`));
+  }
+  elements.push(...input.rows.map((r) => resumeRow(r)));
 
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
-  const cwd = input.projectValue;
-  if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_page", args: { page: input.page - 1, kw, cwd } });
-  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_page", args: { page: input.page + 1, kw, cwd } });
-  pageButtons.push({ text: "返回项目", action: "sessions_projects", args: { page: 0, kw: "" } });
+  if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_page", args: { page: input.page - 1, kw, ...carried } });
+  if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_page", args: { page: input.page + 1, kw, ...carried } });
+  if (input.keyword) pageButtons.push(clearButton("sessions_page", { kw: "", ...carried }));
+  // 「返回项目」只在从项目进来时才有：/sessions 是跨项目视图，没有“上一级项目”可回
+  if (cwd) pageButtons.push({ text: "返回项目", action: "project_page", args: { page: 0, kw: pkw } });
   elements.push(...buttonGrid(pageButtons, 2));
 
   return cardShell({
     title: "会话列表",
-    subtitle: input.projectLabel,
+    subtitle: input.keyword ? `${input.projectLabel} · 关键词 ${input.keyword}` : input.projectLabel,
     tags: input.bindingName ? [{ text: `绑定中：${input.bindingName}`, color: "blue" }] : undefined,
     elements,
   });
@@ -718,17 +797,18 @@ export interface ReplayPiece {
   markdown: string;
 }
 
-/** renderItemMarkdown 的说话人前缀：气泡里改成灰色小字标签（用户要求把图标加回来，不然分不清谁说的） */
+/** renderItemMarkdown 的说话人前缀（不含换行）：气泡里改成灰色小字标签（用户要求把图标加回来，不然分不清谁说的）。
+ *  ⚠ 只匹配到 `**👤 我**` 为止：后面可能还跟着「（续）」和灰色时间戳，不能连换行一起匹配。 */
 const SPEAKER_LABEL: Record<string, string> = {
-  user: "**👤 我**\n",
-  assistant: "**🤖 Pi**\n",
+  user: "**👤 我**",
+  assistant: "**🤖 Pi**",
 };
 
 function withSpeakerLabel(kind: string, piece: string): string {
   const bold = SPEAKER_LABEL[kind];
   if (!bold || !piece.startsWith(bold)) return piece;
   const label = kind === "user" ? "👤 我" : "🤖 Pi";
-  return piece.replace(bold, `<font color='grey'>${label}</font>\n`);
+  return `<font color='grey'>${label}</font>${piece.slice(bold.length)}`;
 }
 
 export interface ReplayBubbleBudget {

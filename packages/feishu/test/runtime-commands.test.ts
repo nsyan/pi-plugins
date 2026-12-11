@@ -28,6 +28,19 @@ const userMsg = (id: string, parentId: string | null, text: string) => ({
   message: { role: "user", content: [{ type: "text", text }] },
 });
 
+/** 卡片里所有指定 tag 的节点（测试断言用：form/input/button…） */
+function collect(card: any, tag: string): any[] {
+  const out: any[] = [];
+  const walk = (n: any): void => {
+    if (Array.isArray(n)) return n.forEach(walk);
+    if (!n || typeof n !== "object") return;
+    if (n.tag === tag) out.push(n);
+    for (const v of Object.values(n)) walk(v);
+  };
+  walk(card);
+  return out;
+}
+
 function setup(opts: { bind?: boolean | "empty" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "rt-cmd-"));
   const agentDir = join(root, "agent");
@@ -104,15 +117,54 @@ function setup(opts: { bind?: boolean | "empty" } = {}) {
   const textOf = (s: { input: Record<string, unknown> }) => (s.input as { text?: string }).text;
   const allText = (s: { input: Record<string, unknown> }) => JSON.stringify(s.input);
 
-  return { rt, handlers, sent, updates, cleanup, send, title, textOf, allText, pathA, pathEmpty, projA, sessionsDir };
+  return { rt, handlers, sent, updates, cleanup, send, title, textOf, allText, pathA, pathB, pathEmpty, projA, projB, sessionsDir };
 }
 
-test("/sessions：出项目列表卡（不是空卡）", async () => {
-  const { rt, cleanup, send, title } = setup();
+test("/sessions：纯会话列表（跨项目按会话时间倒序），不再弹项目列表", async () => {
+  const { rt, cleanup, send, title, allText } = setup();
   try {
     await rt.start();
     const sent = await send("/sessions");
+    assert.equal(title(sent[0]), "会话列表", "sessions = 会话，第一屏就该是会话");
+    // 跨项目视图必须在行里标出项目名，否则同名会话分不清
+    assert.match(allText(sent[0]), /proj-a/);
+    assert.match(allText(sent[0]), /proj-b/);
+    // 卡上有搜索框（跨项目作用域），但没有「返回项目」——这一层没有上一级
+    const card = (sent[0].input as any).card;
+    assert.equal(collect(card, "form").length, 1, "会话卡要有搜索框");
+    assert.equal(collect(card, "input")[0].name.startsWith("q:sessions:all:"), true, `scope 应是 all：${collect(card, "input")[0].name}`);
+    assert.equal(collect(card, "button").some((b: any) => b.text.content === "返回项目"), false, "跨项目视图不该有「返回项目」");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("/project：纯项目列表（按项目内最新会话排序），点进去才是会话", async () => {
+  const { rt, cleanup, send, title, allText } = setup();
+  try {
+    await rt.start();
+    const sent = await send("/project");
     assert.equal(title(sent[0]), "项目列表");
+    const card = (sent[0].input as any).card;
+    assert.equal(collect(card, "form").length, 1, "项目卡要有搜索框");
+    assert.match(collect(card, "input")[0].name, /^q:projects:all:\d+$/);
+    // 项目搜索只认项目名/路径：组内会话名/首条消息不参与（那是 /sessions 的事）
+    assert.doesNotMatch(allText(sent[0]), /帮我做部署回归清单/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("/project 关键词：只按项目名/路径过滤，不拿组内会话名凑命中", async () => {
+  const { rt, cleanup, send, title, allText, projA } = setup();
+  try {
+    await rt.start();
+    const byName = await send("/project proj-a");
+    assert.equal(title(byName[0]), "项目列表");
+    assert.match(allText(byName[0]), new RegExp(projA.split("/").pop()!), "项目名命中");
+    const bySession = await send("/project 部署");
+    // 「部署」只在 proj-a 的会话首条消息里：项目列表不该因此命中
+    assert.doesNotMatch(allText(bySession[0]), /interactive_container/, "项目搜索不该被会话内容带出命中");
   } finally {
     await cleanup();
   }
@@ -132,13 +184,14 @@ test("/sessions 关键词：直接出跨项目命中列表（回归：以前关�
   }
 });
 
-test("/sessions 关键词 命中 0 条：说明只查索引字段，不给空卡", async () => {
-  const { rt, cleanup, send, textOf } = setup();
+test("/sessions 关键词 命中 0 条：给带搜索框的卡 + 卡内说明（不再发第二条纯文本把搜索框弄丢）", async () => {
+  const { rt, cleanup, send, title, allText } = setup();
   try {
     await rt.start();
     const sent = await send("/sessions 绝不存在的关键词");
-    assert.equal(textOf(sent[0]) !== undefined, true, "应是纯文本提示而不是空列表卡");
-    assert.match(textOf(sent[0])!, /只查索引字段/);
+    assert.equal(title(sent[0]), "会话列表", "0 命中也要是一张能继续操作的卡");
+    assert.match(allText(sent[0]), /没有会话名或首条消息含/, "卡内要说明搜了哪一层");
+    assert.equal(collect((sent[0].input as any).card, "input").length, 1, "输入框要留着，方便改词重搜");
   } finally {
     await cleanup();
   }
@@ -164,7 +217,7 @@ test("点「进入」大项目（205 个会话）必须真发出卡片，不能�
     // 索引刷新有 INDEX_DEBOUNCE_MS(2s) 节流：等过窗口，否则刚建的文件进不了索引（假绿）
     await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
     sent.length = 0;
-    void handlers.message({ chatId: "oc_chat", chatType: "p2p", senderId: "ou_owner", content: "/sessions", messageId: "om_bulk_1" } as never);
+    void handlers.message({ chatId: "oc_chat", chatType: "p2p", senderId: "ou_owner", content: "/project", messageId: "om_bulk_1" } as never);
     for (let i = 0; i < 300 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(title(sent[0]), "项目列表");
 
@@ -175,7 +228,7 @@ test("点「进入」大项目（205 个会话）必须真发出卡片，不能�
       messageId: "om_bulk_card",
       chatId: "oc_chat",
       operator: { openId: "ou_owner" },
-      action: { tag: "button", value: { a: "sessions_project", cwd: "p:/bulk/proj" } },
+      action: { tag: "button", value: { a: "project_enter", cwd: "p:/bulk/proj" } },
     });
     for (let i = 0; i < 300 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(sent.length > 0, "点「进入」后必须发卡（发不出 = 用户看到「点了没反应」）");
@@ -258,7 +311,7 @@ test("「历史」默认打开最新一页（回归：last 游标曾落在倒数
   try {
     await rt.start();
     await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
-    // 造 11 轮追加对话：1 + 22 = 23 条 → 3 页（REPLAY_PAGE_MAX_ITEMS=10）
+    // 造 11 轮追加对话：1 + 22 = 23 条 → 4 页（REPLAY_PAGE_MAX_ITEMS=6，一页一屏）
     const { writeFileSync: wf, readFileSync: rf } = await import("node:fs");
     const lines = rf(pathA, "utf8").trim().split("\n");
     let parent = "sess-a-m1";
@@ -276,9 +329,9 @@ test("「历史」默认打开最新一页（回归：last 游标曾落在倒数
     const card: any = (sent[0]?.input as any)?.card;
     assert.ok(card, "必须发卡");
     const note = card.body.elements.find((e: any) => e.tag === "div")?.text?.content ?? "";
-    assert.match(note, /第 3 \/ 3 页/, `默认最新一页：${note}`);
+    assert.match(note, /第 4 \/ 4 页/, `默认最新一页：${note}`);
     assert.match(JSON.stringify(card), /第12轮回答/, "内容是最新一轮");
-    // 第 3 页顶部有「上一页」（回归：第 2 页曾因 cursor undefined 判定丢失上一页，回不去前一页）
+    // 最后一页顶部有「上一页」（回归：第 2 页曾因 cursor undefined 判定丢失上一页，回不去前一页）
     const top = card.body.elements[0];
     const navLabels = top.tag === "column_set" ? top.columns.map((c: any) => c.elements[0]?.text?.content) : [top.text?.content];
     assert.deepEqual(navLabels, ["上一页"], `顶部导航：${JSON.stringify(navLabels)}`);
@@ -317,7 +370,9 @@ test("实时镜像：外部写入绑定会话 → 自动推直播卡，连续写
     const card: any = (sent[0]?.input as any)?.card;
     assert.ok(card, "外部写入必须自动推镜像卡");
     assert.match(JSON.stringify(card), /终端里的回答/, "内容是外部刚写的");
-    assert.match(JSON.stringify(card), /只读镜像/, "要说明这是只读镜像");
+    // 用户定案：卡上不再放「只读镜像；发消息即接管」那行小字，只留页码
+    assert.doesNotMatch(JSON.stringify(card), /只读镜像/, "不该再出现只读镜像小字");
+    assert.match(JSON.stringify(card), /第 \d+ \/ \d+ 页/, "页码仍要保留");
     const firstId = sent[0].messageId;
     assert.ok(firstId, "镜像卡要有 messageId 供后续 patch");
 
@@ -625,12 +680,12 @@ test("按钮点击后不刷屏：翻页/进入/返回/回放翻页都是 patch �
     };
 
     // 「进入项目」→ patch 被点击的那张卡（新内容出现在用户当前看的位置，不用滚到底部）
-    const enter = await click({ a: "sessions_project", cwd: `p:${projA}` });
+    const enter = await click({ a: "project_enter", cwd: `p:${projA}` });
     assert.ok(enter.patched, "进入项目应原地刷新原卡，不该另发一条");
     assert.equal(titleOf(enter.card), "会话列表");
 
     // 「返回项目」→ 同一张卡切回项目列表
-    const back = await click({ a: "sessions_projects", page: 0, kw: "" });
+    const back = await click({ a: "project_page", page: 0, kw: "" });
     assert.ok(back.patched, "返回项目应原地刷新原卡");
     assert.equal(titleOf(back.card), "项目列表");
 
@@ -759,7 +814,7 @@ test("项目列表卡：不再置顶「全部项目的最新会话」虚拟行�
   const { rt, cleanup, send } = setup();
   try {
     await rt.start();
-    const sent = await send("/sessions");
+    const sent = await send("/project");
     assert.equal(sent[0] && (sent[0].input as any).card?.header?.title?.content, "项目列表");
     const json = JSON.stringify(sent[0].input);
     assert.doesNotMatch(json, /全部项目的最新会话/, "项目列表不该再多一层跨项目视图");
@@ -773,7 +828,7 @@ test("外部改名后进入会话列表：标题就是新名字（回归：就�
   const { rt, handlers, cleanup, send, sent, updates, pathA, projA } = setup({ bind: true });
   try {
     await rt.start();
-    await send("/sessions"); // 先出项目列表（此时索引里还没有名字）
+    await send("/project"); // 先出项目列表（此时索引里还没有名字）
     // 模拟 pi-web / 终端改名：往会话文件追加 session_info
     const { appendFileSync } = await import("node:fs");
     appendFileSync(pathA, JSON.stringify({ type: "session_info", id: "rename-1", timestamp: new Date().toISOString(), name: "改名后的标题" }) + "\n");
@@ -782,13 +837,149 @@ test("外部改名后进入会话列表：标题就是新名字（回归：就�
 
     sent.length = 0;
     updates.length = 0;
-    void (handlers as any).cardAction({ messageId: "om_projects", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value: { a: "sessions_project", cwd: `p:${projA}` } } });
+    void (handlers as any).cardAction({ messageId: "om_projects", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value: { a: "project_enter", cwd: `p:${projA}` } } });
     for (let i = 0; i < 300 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
 
     assert.equal(updates.length, 1, "进入项目应就地刷新那张卡");
     const json = JSON.stringify(updates[0].card);
     assert.match(json, /改名后的标题/, `会话列表必须显示最新名字，实际：${json.slice(0, 300)}`);
     assert.doesNotMatch(json, /帮我做部署回归清单/, "改名后不该再退回首条消息当标题");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("搜索框（form 提交）：值只在 raw.action.form_value 里，SDK 归一化会丢掉它", async () => {
+  const { rt, handlers, cleanup, send, sent, updates, pathA } = setup();
+  try {
+    await rt.start();
+    await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
+    // 先打开跨项目会话列表
+    sent.length = 0;
+    updates.length = 0;
+    void handlers.message({ chatId: "oc_chat", chatType: "p2p", senderId: "ou_owner", content: "/sessions", messageId: "om_s1" } as never);
+    for (let i = 0; i < 200 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const cardId = updates[0]?.id ?? sent[0].messageId;
+
+    // 点「搜索」：action.tag=button，form_value 带用户输入，value 里只有 behaviors 的 a
+    sent.length = 0;
+    updates.length = 0;
+    void (handlers as any).cardAction({
+      messageId: cardId,
+      chatId: "oc_chat",
+      operator: { openId: "ou_owner" },
+      action: { tag: "button", value: { a: "sessions_search", cwd: "" }, form_value: { "q:sessions:all:7": "回放" } },
+      raw: { action: { tag: "button", value: { a: "sessions_search", cwd: "" }, form_value: { "q:sessions:all:7": "回放" } }, operator: { open_id: "ou_owner" }, context: { open_message_id: cardId, open_chat_id: "oc_chat" } },
+    });
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(updates.length, 1, "搜索应就地刷新那张卡");
+    const json = JSON.stringify(updates[0].card);
+    assert.match(json, /看看回放渲染/, "应命中 sess-b 的首条消息");
+    assert.doesNotMatch(json, /帮我做部署回归清单/, "未命中的会话不该出现");
+    assert.match(json, /"default_value":"回放"/, "输入框必须回填关键词（整卡 patch 会重建 input）");
+    assert.match(json, /关键词「回放」/);
+
+    // value 缺失（客户端忽略 behaviors）也要能靠 form_value 的 name 前缀兜底路由
+    sent.length = 0;
+    updates.length = 0;
+    void (handlers as any).cardAction({
+      messageId: cardId,
+      chatId: "oc_chat",
+      operator: { openId: "ou_owner" },
+      action: { tag: "button", form_value: { "q:sessions:all:8": "部署" } },
+      raw: { action: { tag: "button", form_value: { "q:sessions:all:8": "部署" } } },
+    });
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(updates.length, 1, "没有 behaviors.value 时也要能搜（靠 input.name 的 kind/scope）");
+    assert.match(JSON.stringify(updates[0].card), /帮我做部署回归清单/);
+    assert.equal(pathA.endsWith(".jsonl"), true, "（占位：确保 setup 返回的 pathA 可用）");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("项目列表搜索框：只按项目名/路径过滤，且项目关键词不串到会话列表", async () => {
+  const { rt, handlers, cleanup, send, sent, updates, projA } = setup();
+  try {
+    await rt.start();
+    await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
+    sent.length = 0;
+    updates.length = 0;
+    void handlers.message({ chatId: "oc_chat", chatType: "p2p", senderId: "ou_owner", content: "/project", messageId: "om_p1" } as never);
+    for (let i = 0; i < 200 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const cardId = updates[0]?.id ?? sent[0].messageId;
+
+    sent.length = 0;
+    updates.length = 0;
+    void (handlers as any).cardAction({
+      messageId: cardId,
+      chatId: "oc_chat",
+      operator: { openId: "ou_owner" },
+      action: { tag: "button", value: { a: "project_search" }, form_value: { "q:projects:all:3": "proj-a" } },
+      raw: { action: { tag: "button", value: { a: "project_search" }, form_value: { "q:projects:all:3": "proj-a" } } },
+    });
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const json = JSON.stringify(updates[0].card);
+    assert.match(json, /proj-a/, "命中项目名");
+    assert.doesNotMatch(json, /proj-b/, "未命中的项目不该出现");
+    assert.match(json, /"default_value":"proj-a"/);
+
+    // 点进项目：项目关键词只用于「返回项目」还原，不能当成会话关键词
+    const cwd = projA;
+    sent.length = 0;
+    updates.length = 0;
+    void (handlers as any).cardAction({
+      messageId: cardId,
+      chatId: "oc_chat",
+      operator: { openId: "ou_owner" },
+      action: { tag: "button", value: { a: "project_enter", cwd: `p:${cwd}`, kw: "proj-a" } },
+    });
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const sessions = JSON.stringify(updates[0].card);
+    assert.match(sessions, /会话列表/);
+    assert.match(sessions, /"default_value":""/, "会话列表的搜索框不该继承项目关键词");
+    assert.match(sessions, /"kw":"proj-a"/, "但「返回项目」要带着它，回去还是过滤态");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("单项目内搜索：作用域落在该项目（scope=base64url(cwd)）", async () => {
+  const { rt, handlers, cleanup, send, sent, updates, projA, projB } = setup();
+  try {
+    await rt.start();
+    await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
+    const scope = Buffer.from(projA, "utf8").toString("base64url");
+    sent.length = 0;
+    updates.length = 0;
+    void (handlers as any).cardAction({
+      messageId: "om_scope",
+      chatId: "oc_chat",
+      operator: { openId: "ou_owner" },
+      action: { tag: "button", form_value: { [`q:sessions:${scope}:5`]: "部署" } },
+      raw: { action: { tag: "button", form_value: { [`q:sessions:${scope}:5`]: "部署" } } },
+    });
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const json = JSON.stringify(updates[0].card);
+    assert.match(json, /帮我做部署回归清单/);
+    assert.doesNotMatch(json, /看看回放渲染/, `不该越界搜到 ${projB}`);
+    assert.match(json, new RegExp(`"cwd":"${projA.replace(/\//g, "\\/")}"`), "翻页/清除搜索要带回同一个项目");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("/home：发出去的就是首页卡本体（回归：曾多套一层 {card} → 飞书 200621 拒收，命令完全没反应）", async () => {
+  const { rt, cleanup, send } = setup();
+  try {
+    await rt.start();
+    const sent = await send("/home");
+    const input: any = sent[0]?.input;
+    assert.ok(input?.card, `必须发出卡片，实际：${JSON.stringify(input)?.slice(0, 200)}`);
+    assert.equal(input.card.schema, "2.0", "外层本身就是卡片");
+    assert.equal(input.card.card, undefined, "不能再嵌一层 card（飞书会 400 parse err）");
+    assert.equal(input.card.header?.title?.content, "Pi 首页");
+    assert.ok((input.card.body?.elements ?? []).length >= 3, "首页至少有状态行 + 两组按钮");
   } finally {
     await cleanup();
   }
