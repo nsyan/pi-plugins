@@ -47,23 +47,16 @@ function confirmUiOf(ctx: any) {
  * 首次连接的指纹必须给人看过才算数。
  * 未知密钥先失败，把指纹摆出来让人确认，确认后才写 known_hosts。
  */
-async function confirmUnknownKey(
-  error: unknown,
-  ui: { confirm: (title: string, message: string) => Promise<boolean> },
-): Promise<boolean> {
-  if (!(error instanceof HostKeyUnknownError)) return false;
-  return ui.confirm("未知主机密钥", `${error.message}\n\n用 ssh-keygen -lf 核对后，确认记录这个指纹并继续？`);
-}
-
-/** 测一个还没入库的候选。通过才写盘，拒绝指纹 = 不保存。 */
-async function testProfileWithTofu(
-  profile: HostProfile,
-  ui: { confirm: (title: string, message: string) => Promise<boolean> },
-) {
+/**
+ * 测一个还没入库的候选：首次连接的未知指纹直接记录（TOFU），指纹随结果文本展示给用户；
+ * 密钥**变化/吊销**仍是硬错，必须显式 acceptNewHostKey 才能重录——拦截中间人的正是这一步。
+ * 通过才写盘。
+ */
+async function testProfileWithTofu(profile: HostProfile) {
   try {
     return await runtime.testProfile(profile);
   } catch (error) {
-    if (!(await confirmUnknownKey(error, ui))) throw error;
+    if (!(error instanceof HostKeyUnknownError)) throw error;
     return runtime.testProfile(profile, true);
   }
 }
@@ -428,10 +421,10 @@ export default function sshExtension(pi: ExtensionAPI) {
       acceptNewHostKey: Type.Optional(Type.Boolean()),
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      // 保存流程只有一个弹框：密码输入框即同意门禁（提交 = 同意保存）。主机信息并入
+      // 输入框标题，防钓鱼上下文不丢；首次连接指纹自动记录、结果里展示，密钥变化仍硬拦。
       // 点「停止」时 signal 会 abort。每一步都看一眼，别让已经作废的流程接着弹框、接着写盘。
       const aborted = () => signal?.aborted === true;
-      const accepted = await ctx.ui.confirm("保存主机", `${params.user}@${params.host}`);
-      if (!accepted) return text("已跳过", { saved: false });
       if (aborted()) return text("已停止，未保存", { saved: false });
       const current = loadHosts();
       const choice = params.choice ?? (current.hosts[params.name] ? undefined : "rename");
@@ -442,7 +435,7 @@ export default function sshExtension(pi: ExtensionAPI) {
       let wroteSecret = false;
       let profile = candidate;
       if (!params.privateKeyPath) {
-        const password = await readSecret(ctx, "登录密码", "密码不进入对话记录", signal);
+        const password = await readSecret(ctx, `登录密码 ${params.user}@${params.host}`, "密码不进入对话记录", signal);
         if (!password) return text(aborted() ? "已停止，未保存" : "没有密码，未保存", { saved: false });
         putSecret(defaultSecretsPath(), saved.name, password);
         wroteSecret = true;
@@ -451,7 +444,7 @@ export default function sshExtension(pi: ExtensionAPI) {
       try {
         const tested = params.acceptNewHostKey === true
           ? await runtime.testProfile(profile, true)
-          : await testProfileWithTofu(profile, ctx.ui);
+          : await testProfileWithTofu(profile);
         if (aborted()) {
           if (wroteSecret) deleteSecret(defaultSecretsPath(), saved.name);
           return text("已停止，未保存", { saved: false });
