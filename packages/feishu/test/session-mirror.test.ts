@@ -59,9 +59,11 @@ test("「输出中」静默后补一次「已更新」终态，之后不再渲�
   now = 10_500;
   const r = m.reconcile("c1", "/s/a.jsonl", { hostedStreaming: false, stat: stat(200, 10_400) });
   assert.equal(r.action, "render");
+  assert.equal((r as any).live, true, "mtime 距今 <3s = 那边还在输出 → 卡上挂「运行中」");
   now = 15_000;
   const r2 = m.reconcile("c1", "/s/a.jsonl", { hostedStreaming: false, stat: stat(200, 10_400) });
   assert.equal(r2.action, "render", "静默后补终态");
+  assert.equal((r2 as any).live, false, "静默后的终态渲染要摘掉「运行中」");
   now = 16_000;
   const r3 = m.reconcile("c1", "/s/a.jsonl", { hostedStreaming: false, stat: stat(200, 10_400) });
   assert.equal(r3.action, "none", "终态只补一次");

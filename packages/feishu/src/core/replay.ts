@@ -155,7 +155,10 @@ export function renderItemMarkdown(item: ReplayItem): string {
   }
   const label = item.kind === "user" ? "👤 我" : "🤖 Pi";
   const cont = item.cont ? "（续）" : "";
-  const stamp = item.ts === undefined ? "" : ` <font color='grey'>${formatStamp(item.ts)}</font>`;
+  // 标签与时间之间用两个不换行空格：单个 ASCII 空格在飞书富文本里被压成一个，
+  // 而「**🤖 Pi**」和灰色时间贴在一起看着像同一串（用户实测反馈「间距太小」）。
+  // 用 U+00A0 而不是两个普通空格：markdown 渲染器会合并/裁掉行尾普通空格。
+  const stamp = item.ts === undefined ? "" : `\u00a0\u00a0<font color='grey'>${formatStamp(item.ts)}</font>`;
   return `**${label}**${cont}${stamp}\n${item.text}`;
 }
 

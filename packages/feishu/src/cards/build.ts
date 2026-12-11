@@ -296,8 +296,8 @@ export function buildHelpCard(): object {
   // 还要用户先看组名再找命令；平铺后从上往下扫一遍就到底。
   const lines = [
     "`/new [路径]` 新建会话并绑定到这个单聊",
-    "`/sessions` 会话列表（跨项目，按会话时间倒序；卡上可搜会话名 / 首条消息）",
-    "`/project` 项目列表（按最新会话排序；卡上可搜项目名 / 路径）",
+    "`/sessions` 会话列表",
+    "`/project` 项目列表",
     "`/switch 名称` 按名字切到某个会话",
     "`/rename 名称` 手动改名",
     "`/model` 切模型",
@@ -480,8 +480,8 @@ export function buildProjectListCard(input: ProjectListCardInput): object {
   const elements: object[] = [searchForm({ key: "q:projects:all", placeholder: "搜索项目名 / 路径", value: input.keyword, action: "project_search" })];
   if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」`));
   if (input.keyword && input.rows.length === 0) {
-    // 空结果也给一张能继续操作的卡（不发第二条消息）：说清搜了哪一层 + 指向会话语义
-    elements.push(noteText(`没有项目名或路径含「${input.keyword}」。项目搜索只看项目名/路径；找会话内容用 /sessions 关键词。`));
+    // 空结果也给一张能继续操作的卡（不发第二条消息）：只报事实，不写「该怎么搜」的说明书
+    elements.push(noteText(`没有项目名或路径含「${input.keyword}」`));
   }
   elements.push(...input.rows.map((r) => projectRow(r, input.keyword)));
 
@@ -490,6 +490,9 @@ export function buildProjectListCard(input: ProjectListCardInput): object {
   if (input.page > 0) pageButtons.push({ text: "上一页", action: "project_page", args: { page: input.page - 1, kw } });
   if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "project_page", args: { page: input.page + 1, kw } });
   if (input.keyword) pageButtons.push(clearButton("project_page", { kw: "" }));
+  // 「首页」：项目列表是导航一级页，且现在会被**就地 patch 到点它的那张卡上**（飞书不开放客户端滚动，
+  // 只能就地渲染），不给回首页的入口就成了死胡同（悬浮菜单里没有 /home）。
+  pageButtons.push({ text: "首页", action: "cmd", args: { name: "home" } });
   elements.push(...buttonGrid(pageButtons, 2));
 
   return cardShell({
@@ -509,7 +512,7 @@ export interface ResumeRow {
 }
 
 export interface ResumeCardInput {
-  /** header 副标题里的项目名 */
+  /** header 副标题里的项目名；空串 = 跨项目视图，**不写副标题**（标题已是「会话列表」，行内 meta 带项目名） */
   projectLabel: string;
   /** 该项目 cwd；缺省 = 跨项目视图（/sessions 默认），行内 meta 会带项目名 */
   cwd?: string;
@@ -578,7 +581,7 @@ export function buildResumeCard(input: ResumeCardInput): object {
   ];
   if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」`));
   if (input.keyword && input.rows.length === 0) {
-    elements.push(noteText(`没有会话名或首条消息含「${input.keyword}」。会话搜索不查项目路径（项目用 /project）。`));
+    elements.push(noteText(`没有会话名或首条消息含「${input.keyword}」`));
   }
   elements.push(...input.rows.map((r) => resumeRow(r)));
 
@@ -593,7 +596,10 @@ export function buildResumeCard(input: ResumeCardInput): object {
 
   return cardShell({
     title: "会话列表",
-    subtitle: input.keyword ? `${input.projectLabel} · 关键词 ${input.keyword}` : input.projectLabel,
+    // 副标题只说「这是哪个项目的会话」：跨项目视图没有项目可写，就整行省掉——
+    // 「全部项目的最新会话」是同义反复（标题=会话列表、每行 meta 已带项目名），只占版面。
+    // 关键词不进副标题：正文里已有「关键词「x」」一行，同一句话说两遍。
+    subtitle: input.projectLabel || undefined,
     tags: input.bindingName ? [{ text: `绑定中：${input.bindingName}`, color: "blue" }] : undefined,
     elements,
   });
@@ -632,7 +638,6 @@ export function buildModelCard(input: ModelCardInput): object {
   const modelItems = input.models.map((m) => ({ label: m, value: `m:${m}` }));
   const currentModelValue = input.currentModel ? `m:${input.currentModel}` : undefined;
   const elements: object[] = [selectOf(modelItems, currentModelValue, "model_pick")];
-  if (!input.bound) elements.push(noteText("当前没有绑定会话。"));
   return cardShell({
     title: "模型",
     subtitle: `当前：${input.currentModel ?? "-"}`,
@@ -698,8 +703,7 @@ export function buildCompletedCard(input: {
       3,
     ),
   );
-  // 无正文 = 回答已作为原生消息发出，说一句去哪找
-  if (!input.markdown) elements.push(noteText("回答已发在下一条消息里。"));
+  // 不写「回答已发在下一条消息里」这类说明：没有正文就是没有正文，下一张卡自己会说话
   return cardShell({
     title: input.title ?? "Pi",
     subtitle: input.subtitle,
@@ -748,7 +752,8 @@ export function buildDialogCard(input: {
               ],
           2,
         ),
-        noteText(second ? "仅 owner 可操作。" : "仅 owner 可操作 · 10 分钟无操作按取消处理。"),
+        // 只写会改变行为的事实（超时会自动取消）；不写「仅 owner 可操作」——单聊里就 owner 一个人
+        ...(second ? [] : [noteText("10 分钟无操作按取消处理")]),
       ],
     });
   }
@@ -759,7 +764,6 @@ export function buildDialogCard(input: {
       elements: [
         markdown(input.markdown ?? "直接回复一条文本即作为答案。"),
         ...buttonGrid([{ text: "取消", action: "dialog_cancel", args: { id }, icon: ICON.cancel }], 2),
-        noteText("仅 owner 可操作。"),
       ],
     });
   }
@@ -781,7 +785,11 @@ export function buildDialogCard(input: {
     title: `请选择 · ${input.title}`,
     subtitle: pages > 1 ? `第 ${page + 1} / ${pages} 页 · 共 ${all.length} 项` : `共 ${all.length} 项`,
     tone: "orange",
-    elements: [...buttonGrid(buttons, 2), noteText(overflow > 0 ? `仅 owner 可操作 · 选项过多，已只显示前 ${all.length} 项（共 ${rawOptions.length} 项）` : "仅 owner 可操作。")],
+    elements: [
+      ...buttonGrid(buttons, 2),
+      // 只写「被截掉了」这个事实（否则用户以为选项就这些），不写 owner 说明
+      ...(overflow > 0 ? [noteText(`选项过多，已只显示前 ${all.length} 项（共 ${rawOptions.length} 项）`)] : []),
+    ],
   });
 }
 
@@ -871,20 +879,21 @@ export function buildReplayBlocks(
  * 翻长会话的阅读动线是「读完一屏 → 往上翻老内容」，上一页/下一页放顶部不用滚到底；
  * 返回列表/接管这类「读完才做」的动作留在底部。页码+提示（只读占用说明等）在最后。
  */
-export function buildReplayCard(input: { title: string; nav: Button[]; blocks?: object[]; markdown?: string; buttons: Button[]; note?: string }): object {
+export function buildReplayCard(input: { title: string; nav: Button[]; blocks?: object[]; markdown?: string; buttons: Button[]; note?: string; tags?: TextTag[] }): object {
   const elements: object[] = [];
   if (input.nav.length) elements.push(...buttonGrid(input.nav, 2));
   if (input.markdown) elements.push(markdown(input.markdown));
   if (input.blocks?.length) elements.push(...input.blocks);
   elements.push(...buttonGrid(input.buttons, 2));
   if (input.note) elements.push(noteText(input.note));
-  return cardShell({ title: input.title, elements });
+  return cardShell({ title: input.title, tags: input.tags, elements });
 }
 
 // ---------------- 占用卡 ----------------
 
-/** 会话被占用：只读出口 + （有暂存文本时）「重发这条」 */
-export function buildBusyCard(input: { reason: string; owner?: string; preview?: string; resendAction?: string; hint?: string; canTakeover?: boolean }): object {
+/** 会话被占用：只读出口 + （有暂存文本时）「重发这条」。不写「怎么释放占用 / 接管的代价」这类小字：
+ *  卡上已经有「只读查看」与「接管并发送」，用户要做的就是点它。 */
+export function buildBusyCard(input: { reason: string; owner?: string; preview?: string; resendAction?: string }): object {
   const elements: object[] = [];
   if (input.preview) elements.push(markdown(`「${esc(input.preview)}」 <font color='grey'>— 这条消息还没有发出</font>`));
   else elements.push(markdown(esc(input.reason)));
@@ -892,9 +901,6 @@ export function buildBusyCard(input: { reason: string; owner?: string; preview?:
   // 「接管」= 明确要求把会话从别的运行时抢过来（电脑上跑着、人走了、手机接着聊）
   if (input.resendAction) buttons.push({ text: "接管并发送", action: input.resendAction, type: "primary", icon: ICON.retry });
   elements.push(...buttonGrid(buttons, 2));
-  // hint 由调用方按真实占用者（pi-web / 终端 / 另一个 daemon）给，不能一律写「终端 /exit」
-  elements.push(noteText(input.hint || "等占用释放后再发；暂存文本 30 分钟内有效。"));
-  if (input.canTakeover) elements.push(noteText("接管后那边（pi-web / 终端）的上下文会失步，但会话文件是同一份，不影响继续聊。"));
   return cardShell({
     title: "会话在别处使用中",
     subtitle: input.owner,

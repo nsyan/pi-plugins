@@ -159,7 +159,7 @@ node <包目录>/scripts/grant-scopes.mjs
 
 `/help` 与 `/home` 是两件事：前者是命令说明书（纯文字），后者是**首页**（状态 + 快捷入口 + 最近项目，可直接点进去）。
 
-输入框左侧的机器人原生菜单（`pnpm --filter @nsyan/feishu bot-menu` 配置一次）把 `/new` `/sessions` `/project` `/replay` `/stop` 钉在聊天里（原生菜单上限 5 项，`/model` 让位：仍可手打，新建会话卡上也有「切换模型」），手机/PC 都是原生控件。
+输入框左侧的机器人原生菜单（`pnpm --filter @nsyan/feishu bot-menu` 配置一次）把 `/project` `/new` `/sessions` `/replay` `/stop` 钉在聊天里（顺序按使用频率：项目在最前，原生菜单上限 5 项，`/model` 让位：仍可手打，新建会话卡上也有「切换模型」），手机/PC 都是原生控件。
 
 绑定关系存在 `~/.pi/agent/feishu/bindings.json`，daemon 重启后自动恢复。
 

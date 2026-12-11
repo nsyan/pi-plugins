@@ -86,7 +86,7 @@ function setup(opts: { bind?: boolean | "empty" } = {}) {
   }
 
   const sent: { chatId: string; input: Record<string, unknown>; messageId: string }[] = [];
-  const updates: { id: string; card: any }[] = [];
+  const updates: { id: string; card: any; at: number }[] = [];
   const handlers: Record<string, (x: never) => void> = {};
   const channel = {
     on(h: Record<string, (x: never) => void>) { Object.assign(handlers, h); return () => {}; },
@@ -96,7 +96,7 @@ function setup(opts: { bind?: boolean | "empty" } = {}) {
       return m;
     },
     async updateCard(id: string, card: Record<string, unknown>) {
-      updates.push({ id, card });
+      updates.push({ id, card, at: Date.now() });
       // 页内导航（翻页/进入/返回/回放翻页）走 patch 不产新消息：
       // 测试要“用户最终看到的卡”，所以 patch 也计一笔（与 sent 同形状）
       sent.push({ chatId: "oc_chat", input: { card }, messageId: id });
@@ -117,7 +117,27 @@ function setup(opts: { bind?: boolean | "empty" } = {}) {
   const textOf = (s: { input: Record<string, unknown> }) => (s.input as { text?: string }).text;
   const allText = (s: { input: Record<string, unknown> }) => JSON.stringify(s.input);
 
-  return { rt, handlers, sent, updates, cleanup, send, title, textOf, allText, pathA, pathB, pathEmpty, projA, projB, sessionsDir };
+  /** 造第二个 runtime（模拟 daemon 重启）：同一份配置目录，新的假 channel */
+  const restart = (): { rt: FeishuRuntime; sent: { chatId: string; input: Record<string, unknown>; messageId: string }[]; updates: { id: string; card: any; at: number }[] } => {
+    const s2: { chatId: string; input: Record<string, unknown>; messageId: string }[] = [];
+    const u2: { id: string; card: any; at: number }[] = [];
+    const ch = {
+      on() { return () => {}; },
+      async send(chatId: string, input: Record<string, unknown>) {
+        const m = { chatId, input, messageId: `om_restart_${s2.length}` };
+        s2.push(m);
+        return m;
+      },
+      async updateCard(id: string, card: Record<string, unknown>) {
+        u2.push({ id, card, at: Date.now() });
+        s2.push({ chatId: "oc_chat", input: { card }, messageId: id });
+      },
+      async start() {}, async stop() {}, async connect() {}, async disconnect() {},
+    };
+    const rt2 = new FeishuRuntime({ channel: ch as never, paths: { configDir, sessionsDir, agentDir }, log: () => {} });
+    return { rt: rt2, sent: s2, updates: u2 };
+  };
+  return { rt, handlers, sent, updates, cleanup, send, title, textOf, allText, pathA, pathB, pathEmpty, projA, projB, sessionsDir, configDir, agentDir, restart };
 }
 
 test("/sessions：纯会话列表（跨项目按会话时间倒序），不再弹项目列表", async () => {
@@ -270,8 +290,9 @@ test("会话被 pi-web 占用：点「继续」直接只读展示最新对话，
     const json = JSON.stringify(card);
     // 关键：不再给中间占用卡——直接就是回放卡（最新一页），「切换绑定」一键接管挂在同一张卡上
     assert.equal(card.header.title.content, "帮我做部署回归清单", "直接是会话回放卡（标题=会话标题）");
-    assert.match(json, /只读展示/, "要说明当前只读");
-    assert.match(json, /pi-web/, "要说明是谁占着");
+    // 卡底不再写「当前只读展示：正被 pi-web(pid) 使用…」（用户定案：废话，占版面）
+    assert.doesNotMatch(json, /只读展示/, "不该再写只读展示提示");
+    assert.doesNotMatch(json, /pi-web\(pid/, "不该再报占用者 pid");
     assert.match(json, /切换绑定/, "所有会话都能切换绑定进去（占用中自动强制接管）");
     assert.match(json, /"force":"1"/, "占用中的切换绑定必须带 force 标志");
   } finally {
@@ -476,7 +497,7 @@ test("「继续」遇到占用：直接只读展示最新对话 + 「切换绑�
     const json = JSON.stringify(card);
     assert.doesNotMatch(json, /这个会话正在别处使用/, "不再给中间占用卡");
     assert.equal(card.header.title.content, "帮我做部署回归清单", "直接就是会话的回放卡（标题=会话标题）");
-    assert.match(json, /只读展示/, "说明当前只读");
+    assert.doesNotMatch(json, /只读展示/, "不该再写只读展示提示（用户定案：废话）");
     assert.match(json, /切换绑定/, "所有会话都能切换绑定进去");
     assert.match(json, /"force":"1"/, "占用中的切换绑定自动带 force（一键接管）");
 
@@ -501,7 +522,7 @@ test("「继续」遇到占用：直接只读展示最新对话 + 「切换绑�
     for (let i = 0; i < 300 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(updates.length > 0, "上一页应 patch 原卡");
     const patched = JSON.stringify(updates[0].card);
-    assert.match(patched, /只读展示/, "占用提示翻页后还在");
+    assert.doesNotMatch(patched, /只读展示/, "只读提示已删，翻页也不该冒出来");
     assert.match(patched, /切换绑定/, "切换绑定翻页后还在");
     assert.match(patched, /"force":"1"/, "force 标志也在");
   } finally {
@@ -526,7 +547,9 @@ test("点「继续」打开会话：直接回放最新一页，不再发「已�
     assert.ok(card, "打开必须有响应");
     assert.equal(card.header.title.content, "帮我做部署回归清单", "直接是会话的回放卡（标题=会话标题）");
     const json = JSON.stringify(card);
-    assert.match(json, /已切换到这个会话，直接发消息即可继续/);
+    // 卡底不再写「已切换到这个会话，直接发消息即可继续」（用户定案：废话小字）
+    assert.doesNotMatch(json, /已切换到这个会话/);
+    assert.match(json, /第 1 \/ 1 页/, "卡底只留页码");
     assert.match(json, /blue-50/, "最新对话用微信式气泡展示");
     assert.doesNotMatch(json, /"已切换"/, "不再发中间卡");
   } finally {
@@ -981,6 +1004,154 @@ test("/home：发出去的就是首页卡本体（回归：曾多套一层 {card
     assert.equal(input.card.header?.title?.content, "Pi 首页");
     assert.ok((input.card.body?.elements ?? []).length >= 3, "首页至少有状态行 + 两组按钮");
   } finally {
+    await cleanup();
+  }
+});
+
+// ---------- 点击按钮后不新发消息：导航类命令就地 patch ----------
+// 飞书不开放客户端滚动控制（服务端只能发/改/撤，卡片 schema 无 scroll/anchor 字段），
+// 所以「点完内容跑到视口下面、要手动滚」只能靠就地 patch 解决。
+
+/** 触发卡片按钮回调，返回「用户最终看到的那张卡」是不是原卡（patch） */
+async function clickCard(
+  handlers: Record<string, (x: never) => void>,
+  sent: { messageId: string; input: any }[],
+  updates: { id: string; card: any; at: number }[],
+  messageId: string,
+  value: Record<string, unknown>,
+) {
+  sent.length = 0;
+  updates.length = 0;
+  void handlers.cardAction({ messageId, chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value } } as never);
+  for (let i = 0; i < 200 && sent.length === 0 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  return { patched: updates.length > 0 && updates[0].id === messageId, updates, sent };
+}
+
+test("点首页「项目列表」：就地 patch 被点的卡，不新发消息（不用往下滚）", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    const r = await clickCard(handlers, sent, updates, "om_home1", { a: "cmd", name: "project" });
+    assert.ok(r.patched, `应 patch om_home1，实际 updates=${JSON.stringify(r.updates.map((u) => u.id))}`);
+    assert.equal(r.updates[0].card.header.title.content, "项目列表");
+    assert.deepEqual(sent.map((s) => s.messageId), ["om_home1"], "不该出现新消息（新消息会落在视口下方）");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("点「历史」：就地 patch 回放卡（同一张卡里翻页，不新发消息）", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    const r = await clickCard(handlers, sent, updates, "om_done1", { a: "cmd", name: "replay" });
+    assert.ok(r.patched, `应 patch om_done1，实际 updates=${JSON.stringify(r.updates.map((u) => u.id))}`);
+    assert.equal(r.updates[0].card.header.title.content, "帮我做部署回归清单", "标题=会话标题");
+    assert.deepEqual(sent.map((s) => s.messageId), ["om_done1"], "不该出现新消息");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("点 /help：仍发新消息（清单是参考信息，不该把用户正在看的卡替换掉）", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    const r = await clickCard(handlers, sent, updates, "om_any1", { a: "cmd", name: "help" });
+    assert.equal(r.patched, false, "help 不该 patch 掉原卡");
+    assert.equal(r.sent[0].input.card.header.title.content, "Pi 命令清单");
+    assert.notEqual(r.sent[0].messageId, "om_any1", "必须是一条新消息");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("项目列表卡的「首页」：就地 patch 回首页（导航不能成死胡同）", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    const r = await clickCard(handlers, sent, updates, "om_proj1", { a: "cmd", name: "home" });
+    assert.ok(r.patched, `应 patch om_proj1，实际 updates=${JSON.stringify(r.updates.map((u) => u.id))}`);
+    assert.equal(r.updates[0].card.header.title.content, "Pi 首页");
+    assert.deepEqual(sent.map((s) => s.messageId), ["om_proj1"], "不该出现新消息");
+  } finally {
+    await cleanup();
+  }
+});
+
+// ---------- 连点防护：客户端会弹「操作太频繁了，请稍后再试」，我们这侧不该白烧配额 ----------
+
+test("连点同一张卡的同一个按钮：CARD_CLICK_DEDUPE_MS 内只执行一次", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    sent.length = 0;
+    updates.length = 0;
+    // 同一张卡、同一页 → 同参数（真实场景：连点「下一页」但卡还没被 patch，参数完全一样）
+    const value = { a: "sessions_page", cwd: "", page: 0 };
+    void handlers.cardAction({ messageId: "om_dbl", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value } } as never);
+    void handlers.cardAction({ messageId: "om_dbl", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value } } as never);
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(updates.length, 1, `连点只该渲染一次，实际 ${updates.length} 次`);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("翻页/不同参数不会被去重误杀（参数不同就是两次真操作）", async () => {
+  const { rt, handlers, sent, updates, cleanup } = setup({ bind: true });
+  try {
+    await rt.start();
+    sent.length = 0;
+    updates.length = 0;
+    // 不同页 → 不同参数 → 两次都要落地，且第二次必须等够 200ms（单条消息 5 QPS）
+    void handlers.cardAction({ messageId: "om_seq", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value: { a: "sessions_page", cwd: "", page: 0 } } } as never);
+    for (let i = 0; i < 200 && updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    void handlers.cardAction({ messageId: "om_seq", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value: { a: "sessions_page", cwd: "", page: 1 } } } as never);
+    for (let i = 0; i < 200 && updates.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(updates.length, 2, `两次不同页都要生效，实际 ${updates.length}`);
+    const gap = updates[1].at - updates[0].at;
+    assert.ok(gap >= 180, `同一张卡的两次 patch 间隔应 ≥200ms（5 QPS），实际 ${gap}ms`);
+  } finally {
+    await cleanup();
+  }
+});
+
+// ---------- 直播卡登记落盘：daemon 重启后仍 patch 同一张卡，而不是另发一张 ----------
+
+test("重启后外部写入：patch 回原来那张直播卡（不再另发新卡）", async () => {
+  const { rt, handlers, sent, cleanup, pathA, restart } = setup({ bind: true });
+  const rt2Box: { rt?: FeishuRuntime } = {};
+  try {
+    await rt.start();
+    await new Promise((r) => setTimeout(r, INDEX_DEBOUNCE_MS + 200));
+    // 点「继续」→ 出一张回放卡，并把它登记成直播卡（落盘 mirror-cards.json）
+    sent.length = 0;
+    await (handlers as any).cardAction({ messageId: "om_open", chatId: "oc_chat", operator: { openId: "ou_owner" }, action: { tag: "button", value: { a: "open", path: pathA } } });
+    for (let i = 0; i < 300 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    const liveCardId = sent[0]?.messageId;
+    assert.ok(liveCardId, "点继续要出一张卡");
+
+    // 模拟 daemon 重启：老 runtime 停掉，同一份配置目录起一个新的
+    await rt.stop();
+    const second = restart();
+    rt2Box.rt = second.rt;
+    await second.rt.start();
+    // 等首个 tick 建基线（首见不渲染）
+    await new Promise((r) => setTimeout(r, 2000));
+    // 外部（终端 / pi-web）往会话文件里追加一条
+    const { appendFileSync } = await import("node:fs");
+    appendFileSync(
+      pathA,
+      JSON.stringify({ type: "message", id: "ext-1", parentId: "sess-a-m1", message: { role: "assistant", content: [{ type: "text", text: "外部写入的新回答" }] } }) + "\n",
+    );
+    for (let i = 0; i < 600 && second.updates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(second.updates.length > 0, "外部写入应触发镜像 patch");
+    assert.equal(second.updates[0].id, liveCardId, "必须 patch 重启前那张卡，而不是另发一张");
+    assert.doesNotMatch(JSON.stringify(second.sent.filter((x) => x.messageId.startsWith("om_restart_"))), /会话列表|回放/, "不该新发回放卡");
+  } finally {
+    await rt2Box.rt?.stop().catch(() => {});
     await cleanup();
   }
 });

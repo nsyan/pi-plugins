@@ -324,6 +324,9 @@ test("项目列表卡：带关键词时行/返回都带 kw，输入框回填，�
   const plain: any = buildProjectListCard({ rows: [{ value: "p:/w/a", name: "a", meta: "1", bound: false }], page: 0, pages: 1, totalProjects: 1 });
   assert.equal(nodes(plain, "interactive_container")[0].behaviors[0].value.kw, undefined);
   assert.equal(nodes(plain, "button").some((b: any) => b.text.content === "清除搜索"), false);
+  // 导航一级页必须能回首页：项目卡现在会被就地 patch 到点它的那张卡上
+  const home = nodes(plain, "button").find((b: any) => b.text.content === "首页");
+  assert.deepEqual(val(home), { a: "cmd", name: "home" }, "项目列表卡要有「首页」回入口");
 });
 
 test("项目列表卡：命中 0 条时卡内给说明（不发空卡，也不丢搜索框）", () => {
@@ -408,6 +411,21 @@ test("会话列表卡：单项目单页时只留「返回项目」，无翻页�
   assert.deepEqual(labels, ["搜索", "继续", "返回项目"]);
 });
 
+test("会话列表卡：跨项目视图不写副标题（「全部项目的最新会话」是同义反复）", () => {
+  const card: any = buildResumeCard({ projectLabel: "", rows: [row()], page: 0, pages: 1 });
+  assertClean(card, "会话列表卡(跨项目)");
+  assert.equal(card.header.title.content, "会话列表");
+  assert.equal(card.header.subtitle, undefined, "跨项目视图不该有副标题");
+  // 关键词只留在正文那行，不重复进副标题
+  const kw: any = buildResumeCard({ projectLabel: "", rows: [row()], page: 0, pages: 1, keyword: "部署" });
+  assert.equal(kw.header.subtitle, undefined, "关键词不该进副标题");
+  const texts = nodes(kw, "div").filter((d: any) => d.text?.tag === "plain_text").map((d: any) => d.text.content);
+  assert.ok(texts.includes("关键词「部署」"), `关键词提示应在正文：${texts.join("|")}`);
+  // 从项目进来时副标题仍只有项目名
+  const single: any = buildResumeCard({ projectLabel: "pi-plugins", cwd: "/x", rows: [row()], page: 0, pages: 1, keyword: "部署" });
+  assert.equal(single.header.subtitle.content, "pi-plugins");
+});
+
 test("/help 卡：纯文字命令清单，与 /home 首页卡分开", () => {
   const card: any = buildHelpCard();
   assertClean(card, "帮助卡");
@@ -422,7 +440,8 @@ test("/help 卡：纯文字命令清单，与 /home 首页卡分开", () => {
     assert.match(text, new RegExp(cmd.replace("/", "\\/")), `命令清单缺 ${cmd}`);
   }
   // 命令清单只留命令与作用，不写「先选项目再选会话」「推理档位用 /thinking」这类解释
-  for (const noise of ["推理档位", "先选项目", "直接出命中列表", "本轮中途插入", "不动会话文件", "没有别名", "直接发文字就是对话"]) {
+  // 列表命令也不带括号说明（卡上就有搜索框，清单里再说一遍只是占版面）
+  for (const noise of ["推理档位", "先选项目", "直接出命中列表", "本轮中途插入", "不动会话文件", "没有别名", "直接发文字就是对话", "跨项目，按会话时间倒序", "按最新会话排序", "卡上可搜"]) {
     assert.ok(!text.includes(noise), `命令清单不该出现「${noise}」`);
   }
   // 帮助卡里的每条命令必须能被 parser 真的识别（防止文档写了但代码没实现）
@@ -556,7 +575,7 @@ test("已完成卡：生成标题 / 历史 / 解除 一行三个按钮（不再�
   assert.equal(slim.header.text_tag_list, undefined, "无正文时不给已完成 tag（绿色 tone 已够）");
   assert.deepEqual(nodes(slim, "button").map((b: any) => b.text.content), ["生成标题", "历史", "解除"]);
   const notes = nodes(slim, "div").map((n: any) => n.text.content);
-  assert.ok(notes.some((t: string) => /回答已发在下一条消息/.test(t)), `无正文要说清回答在哪：${notes.join("|")}`);
+  assert.deepEqual(notes, [], "无正文不再挂「回答已发在下一条消息里」这类小字");
 });
 
 test("回放气泡：user 右侧蓝底、Pi 左侧通栏，带灰色说话人标签，连续同类合并，超预算整体退回平铺", () => {
@@ -622,7 +641,7 @@ test("排队卡：黄色 tag + 清空排队（不谎称能撤回单条）", () =
 });
 
 test("占用卡：只读出口 + 有暂存文本时给「接管并发送」", () => {
-  const card: any = buildBusyCard({ reason: "owner = 终端 pi · pid 44712", preview: "继续跑一遍回归", resendAction: "takeover", canTakeover: true });
+  const card: any = buildBusyCard({ reason: "owner = 终端 pi · pid 44712", preview: "继续跑一遍回归", resendAction: "takeover" });
   assertClean(card, "占用卡");
   assert.equal(card.header.template, "red");
   assert.equal(card.header.text_tag_list, undefined, "标题已经说了「会话在别处使用中」，不再用 tag 重复一遍");
@@ -630,9 +649,10 @@ test("占用卡：只读出口 + 有暂存文本时给「接管并发送」", ()
   const labels = nodes(card, "button").map((b: any) => b.text.content);
   assert.deepEqual(labels, ["只读查看", "接管并发送"]);
   assert.deepEqual(val(nodes(card, "button")[1]), { a: "takeover" });
+  // 不再写「等占用释放 / 接管后上下文会失步」这类说明性小字（用户定案：卡上按钮已经说清能做什么）
   const notes = nodes(card, "div").map((n: any) => n.text.content);
-  assert.ok(notes.some((t: string) => /30 分钟/.test(t)), "暂存有效期要写在卡上");
-  assert.ok(notes.some((t: string) => /接管后那边.*失步/.test(t)), "要说明接管的风险");
+  assert.deepEqual(notes, [], "占用卡不再挂任何小字");
+  assert.match(nodes(card, "markdown")[0].content, /这条消息还没有发出/, "只留「这条还没发出」这个事实");
 
   const noPreview: any = buildBusyCard({ reason: "会话未绑定" });
   assertClean(noPreview, "占用卡(无暂存)");

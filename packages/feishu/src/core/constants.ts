@@ -10,6 +10,12 @@
  *  注意：这跟 CardKit 流式（10 次/秒、走 card_id）不是一回事——本仓库不开 streaming_mode。 */
 export const CARD_PATCH_MIN_INTERVAL_MS = 200;
 
+/** 连点去重窗口：同一张卡 + 同一个动作（相同参数）在这段时间内重复到达只执行第一次。
+ *  飞书客户端对「连续点按同一张卡」自己会先弹「操作太频繁了，请稍后再试」（客户端节流，插件管不了），
+ *  而那一下我们这边会重算整页回放/列表再 patch 同一张卡——纯烧配额，还容易撞 5 QPS。
+ *  取 500ms：真人连点两次的间隔通常 <500ms，而有意义的「翻下一页再翻下一页」必然先拿到新卡（参数不同）。 */
+export const CARD_CLICK_DEDUPE_MS = 500;
+
 /** 卡片消息上限 30KB（官方：卡片及富文本消息最大 30KB，230025）。正文按 28KB 截断，
  *  余量给 header、按钮行与 JSON 转义膨胀。截断后引导到 /replay 回放。 */
 export const STREAM_BODY_BUDGET_BYTES = 28 * 1024;

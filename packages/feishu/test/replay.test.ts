@@ -168,8 +168,8 @@ test("时间戳：标签后面跟「M月D日 HH:MM」，本地时区，两位补
       { ...assistant("a1", "u1", [{ type: "text", text: "答" }]), timestamp: new Date(2026, 9, 1, 18, 10).toISOString() },
     ],
   });
-  assert.equal(renderItemMarkdown(docs[0]), "**👤 我** <font color='grey'>10月1日 18:09</font>\n问");
-  assert.equal(renderItemMarkdown(docs[1]), "**🤖 Pi** <font color='grey'>10月1日 18:10</font>\n答");
+  assert.equal(renderItemMarkdown(docs[0]), "**👤 我**\u00a0\u00a0<font color='grey'>10月1日 18:09</font>\n问");
+  assert.equal(renderItemMarkdown(docs[1]), "**🤖 Pi**\u00a0\u00a0<font color='grey'>10月1日 18:10</font>\n答");
 });
 
 test("时间戳：条目缺时间 / 时间非法时不渲染（不出现 Invalid Date）", () => {

@@ -41,7 +41,13 @@ interface MirrorChatState {
 }
 
 export type MirrorDecision =
-  | { action: "render"; cardMessageId?: string }
+  | {
+      action: "render";
+      cardMessageId?: string;
+      /** 那边还在输出（mtime 距今 < MIRROR_ACTIVE_MS）：卡上要挂「运行中」状态，
+       *  静默后的那一次终态渲染是 false —— 状态自己消失 */
+      live: boolean;
+    }
   | { action: "none" };
 
 export class SessionMirror {
@@ -122,6 +128,6 @@ export class SessionMirror {
     s.lastRenderAt = this.#now();
     s.pending = false;
     s.activeShown = this.#now() - stat.mtimeMs < MIRROR_ACTIVE_MS;
-    return { action: "render", cardMessageId: s.cardMessageId };
+    return { action: "render", cardMessageId: s.cardMessageId, live: s.activeShown };
   }
 }

@@ -10,6 +10,7 @@ import type { LarkChannel, CardActionEvent, NormalizedMessage } from "@larksuite
 import { BindingStore } from "./core/bindings.js";
 import {
   BUSY_PREVIEW_TTL_MS,
+  CARD_CLICK_DEDUPE_MS,
   CARD_PATCH_MIN_INTERVAL_MS,
   INDEX_DEBOUNCE_MS,
   LINK_NOTICE_GRACE_MS,
@@ -24,6 +25,7 @@ import {
   STREAM_BODY_BUDGET_BYTES,
 } from "./core/constants.js";
 import { CardQueue, type QueuedCard } from "./core/card-queue.js";
+import { MirrorCardStore } from "./core/mirror-cards.js";
 import { LinkNoticeState } from "./core/link-notice.js";
 import { PendingSendStore } from "./core/pending-send.js";
 import { loadConfig, saveConfig, type FeishuConfig } from "./core/config.js";
@@ -188,10 +190,17 @@ export class FeishuRuntime {
   #mirrorTimer?: ReturnType<typeof setInterval>;
   #fingerprints!: SessionFingerprints;
   #mirror!: SessionMirror;
-  /** 回放卡附带状态（占用提示/「切到这边」按钮），按落地卡片 messageId 记：翻页 patch 时原样带回，否则翻一页就丢 */
-  #replayExtras = new Map<string, { hint?: string; extraButtons?: Button[] }>();
+  /** 直播卡登记（落盘）：重启后仍 patch 同一张卡，而不是另发一张（见 core/mirror-cards.ts） */
+  #mirrorCards!: MirrorCardStore;
+  /** 回放卡附带的旧字段占位已删：卡底现在只写页码 */
   /** 首页卡的 messageId：点「解除绑定」时要判断被点的是不是首页卡（首页就地刷新状态，其它卡改成终态卡） */
   #homeCards = new Set<string>();
+  /** 同一条消息的 patch 时间表：飞书单条消息更新频控 5 QPS（见 constants.ts），
+   *  连点翻页/镜像/回调 patch 共用一个预算，撞上限会回 230020 → patch 被静默丢弃，
+   *  用户看到的就是「点了没反应」。所有 patch 走 #patchCard 排队。 */
+  #patchAt = new Map<string, number>();
+  /** 连点去重：同卡 + 同动作 + 同参数的点击在 CARD_CLICK_DEDUPE_MS 内只执行一次 */
+  #recentClicks = new Map<string, number>();
   #unsubscribe?: () => void;
 
   constructor(deps: RuntimeDeps) {
@@ -243,6 +252,7 @@ export class FeishuRuntime {
     const trust = defaultTrustLookup(this.#paths.agentDir);
     this.#fingerprints = new SessionFingerprints();
     this.#mirror = new SessionMirror({ now: this.#now });
+    this.#mirrorCards = new MirrorCardStore(join(this.#paths.configDir, "mirror-cards.json"));
     this.#host = new SessionHost({
       agentDir: this.#paths.agentDir,
       maxLiveSessions: this.#cfg.maxLiveSessions,
@@ -274,6 +284,9 @@ export class FeishuRuntime {
       this.#lastTickAt = now;
     }, LINK_NOTICE_TICK_MS);
     // 实时镜像（方案 A）：外部写入绑定的会话 → 节流 patch 直播卡（详见 core/session-mirror.ts）
+    // 先把磁盘上登记的直播卡装回去：否则 daemon 重启后旧卡永远停在旧页，
+    // 下一次外部写入只能另发一张新卡（聊天里就会同时挂着两张回放卡）。
+    this.#restoreLiveCards();
     this.#mirrorTimer = setInterval(() => this.#mirrorTick(), MIRROR_TICK_MS);
     const { stale, total } = this.#bindings.validate();
     this.#log(`started: bindings=${total} stale=${stale.length} index=${this.#index.length} sessions, owner=${this.#cfg.ownerOpenId ? "bound" : "provisioning"}`);
@@ -324,7 +337,7 @@ export class FeishuRuntime {
     if (verdict.decision === "reject") {
       // provisioning 期静默（只响应引导卡与码）；绑定后非名单私聊回一条提示卡（含其 open_id 便于加白）
       if (!this.#policy.provisioning) {
-        await this.#channel.send(msg.chatId, { card: buildCard({ title: "未授权", tone: "red", markdown: `当前账号不在允许名单。你的 open_id：\n\`${msg.senderId}\`\n把这串发给 owner 加白即可。`, note: "Pi · 仅 owner/allowlist 可用" }) } as any);
+        await this.#channel.send(msg.chatId, { card: buildCard({ title: "未授权", tone: "red", markdown: `当前账号不在允许名单。你的 open_id：\n\`${msg.senderId}\`\n把这串发给 owner 加白即可。` }) } as any);
       }
       return;
     }
@@ -348,14 +361,19 @@ export class FeishuRuntime {
 
   // ---------------- 命令 ----------------
 
-  async #runCommand(msg: NormalizedMessage, cmd: Command): Promise<void> {
+  async #runCommand(msg: NormalizedMessage, cmd: Command, opts: { patchTo?: string } = {}): Promise<void> {
     const chatId = msg.chatId;
     const reply = (input: any) => this.#channel.send(chatId, input, { replyTo: msg.messageId });
+    // 卡片按钮触发时 opts.patchTo = 被点那张卡的 messageId：导航类命令就地渲染在它里面，
+    // 不新发消息。**飞书不开放客户端滚动控制**（服务端只能发/改/撤，卡片 schema 也没有
+    // scroll/anchor 字段），所以新消息一旦落在视口下方，用户只能自己往下滚；
+    // 就地 patch 才是唯一「不用滚」的路径。
+    const patchTo = opts.patchTo;
     switch (cmd.name) {
       case "help":
         return void (await reply({ card: buildHelpCard() }));
       case "home":
-        return void (await this.#showHomeCard(chatId, msg.messageId));
+        return void (await this.#showHomeCard(chatId, msg.messageId, patchTo));
       case "new": {
         const cwd = cmd.path ? expandPath(cmd.path, this.#cfg.defaultCwd) : this.#cfg.defaultCwd;
         if (!cwd || !existsSync(cwd)) return void (await reply({ text: `❌ 目录不存在：${cwd ?? "(未配置 defaultCwd，请 /new <路径>)"}` }));
@@ -368,10 +386,10 @@ export class FeishuRuntime {
       }
       case "sessions":
         // 纯会话列表：跨项目、按会话时间倒序，卡上有搜索框（只搜会话名/首条消息）
-        return void (await this.#showSessions(chatId, cmd.keyword, undefined, 0, { replyTo: msg.messageId }));
+        return void (await this.#showSessions(chatId, cmd.keyword, undefined, 0, { replyTo: msg.messageId, patchTo }));
       case "project":
         // 纯项目列表：按组内最新会话排序，卡上有搜索框（只搜项目名/路径）
-        return void (await this.#showProjects(chatId, cmd.keyword, 0, { replyTo: msg.messageId }));
+        return void (await this.#showProjects(chatId, cmd.keyword, 0, { replyTo: msg.messageId, patchTo }));
       case "switch":
         return void (await this.#switch(msg, cmd.target));
       case "rename": {
@@ -387,9 +405,9 @@ export class FeishuRuntime {
         return void (await this.#autoNameSession(chatId));
       }
       case "model":
-        return void (await this.#showModelCard(msg));
+        return void (await this.#showModelCard(msg, patchTo));
       case "replay":
-        return void (await this.#replay(msg, { cursor: undefined }));
+        return void (await this.#replay(msg, { cursor: undefined }, patchTo));
       case "stop":
         await this.#host.abort(chatId);
         return void (await reply({ text: "⏹ 已停止" }));
@@ -850,6 +868,20 @@ export class FeishuRuntime {
     const option = evt.action.option === undefined ? undefined : String(evt.action.option);
     const value: Record<string, string> = { ...rawValue, ...(option !== undefined ? { option } : {}) };
     const a = tag === "overflow" ? "overflow_menu" : String(rawValue.a ?? "");
+    // 连点去重：同一张卡 + 同一动作 + 同一参数在 CARD_CLICK_DEDUPE_MS 内只做第一次。
+    // 客户端对「连续点按同一张卡」自己会弹「操作太频繁了，请稍后再试」（它不等我们响应就拦了），
+    // 而每一下到我们这里都是「重算整页回放 + patch 同一张卡」，白烧配额还容易撞 5 QPS 的 230020。
+    // 翻到下一页后新卡带的是新的 nextCursor（参数不同），所以正常的连续翻页不会被误杀。
+    if (a) {
+      const key = `${evt.messageId}|${a}|${JSON.stringify({ ...value, n: undefined })}`;
+      const now = this.#now();
+      const prev = this.#recentClicks.get(key);
+      if (prev !== undefined && now - prev < CARD_CLICK_DEDUPE_MS) return;
+      this.#recentClicks.set(key, now);
+      if (this.#recentClicks.size > 200) {
+        for (const [k, t] of this.#recentClicks) if (now - t > 60_000) this.#recentClicks.delete(k);
+      }
+    }
     const isOwner = this.#policy.checkOwnerOnly(op);
     if (a.startsWith("dialog_")) {
       if (!isOwner) return void (await this.#channel.send(evt.chatId, { text: "仅 owner 可操作" }));
@@ -1034,7 +1066,15 @@ export class FeishuRuntime {
       await this.#unbind(chatId, { cardMessageId: messageId });
       return;
     }
-    await this.#runCommand({ chatId, messageId, senderId: op, content: "/" + name, chatType: "p2p" } as NormalizedMessage, { name } as Command);
+    // 导航类命令就地渲染在被点的那张卡里（用户不用往下滚）；
+    // new/switch/stop/help 仍发新消息：它们要么改变会话本身（卡上写的东西会立刻过期），
+    // 要么是纯参考信息（把用户正在看的卡替换成清单反而碍事）。
+    const inPlace = new Set(["sessions", "project", "model", "replay", "home"]);
+    await this.#runCommand(
+      { chatId, messageId, senderId: op, content: "/" + name, chatType: "p2p" } as NormalizedMessage,
+      { name } as Command,
+      inPlace.has(name) ? { patchTo: messageId } : undefined,
+    );
   }
 
   /**
@@ -1175,6 +1215,23 @@ export class FeishuRuntime {
    * 当前看的那张卡里直接变——根本不需要滚动，也省得单聊被一串列表卡刷满。
    * patch 失败（卡太旧/被删）时退回发新消息，不能因为一个 patch 丢掉结果。
    */
+  /**
+   * 所有整卡 patch 的唯一入口：同一条消息距上次 patch < CARD_PATCH_MIN_INTERVAL_MS 时**等**（不是丢）。
+   * 飞书单条消息 5 QPS，超限回 230020、卡片静默不更新——用户视角就是「点了没反应」，然后更用力点。
+   * 等一等只多花最多 200ms，比静默丢弃强。
+   */
+  async #patchCard(id: string, card: object): Promise<void> {
+    const now = this.#now();
+    const since = now - (this.#patchAt.get(id) ?? 0);
+    const wait = Math.max(0, CARD_PATCH_MIN_INTERVAL_MS - since);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    this.#patchAt.set(id, this.#now());
+    if (this.#patchAt.size > 200) {
+      for (const [k, t] of this.#patchAt) if (now - t > 60_000) this.#patchAt.delete(k);
+    }
+    await this.#channel.updateCard(id, card);
+  }
+
   async #sendOrPatch(chatId: string, card: object, opts: { patchTo?: string; replyTo?: string }): Promise<string | undefined> {
     // 护栏：卡被多套了一层 `{card}` 时飞书直接 400（200621 parse card json err），
     // 命令看上去就“没任何反应”。别静默失败，也别把请求打出去。
@@ -1184,10 +1241,17 @@ export class FeishuRuntime {
     }
     if (opts.patchTo) {
       try {
-        await this.#channel.updateCard(opts.patchTo, card);
+        await this.#patchCard(opts.patchTo, card);
+        // 这张卡已经不是首页了（被导航卡覆盖）：从首页卡登记表里抹掉。
+        // 不抹的话，用户在这张卡上点「解除绑定」时会被当成首页卡重渲染成首页（#unbind 按这个集合分支）。
+        // #showHomeCard 自己也是走这个方法，它随后会 #rememberHomeCard 重新登记，顺序安全。
+        this.#homeCards.delete(opts.patchTo);
         return opts.patchTo;
       } catch (e) {
-        this.#log(`patch card failed, fallback to send: ${(e as Error)?.message}`);
+        // 回落发新消息可以，但必须留痕：新消息落在视口下方，用户看到的就是「点了没反应 + 内容跑到下面」。
+        // 带 card 标题与 messageId，出问题时能对上是哪张卡、为什么 patch 不了（超 14 天 / 被撤回 / 无权限）。
+        const title = (card as any)?.header?.title?.content ?? "(无标题)";
+        this.#log(`patch card failed, fallback to send new message: messageId=${opts.patchTo} title=${title} err=${(e as Error)?.message}`);
       }
     }
     const sent = await this.#channel.send(chatId, { card } as any, opts.replyTo ? { replyTo: opts.replyTo } : undefined);
@@ -1268,7 +1332,8 @@ export class FeishuRuntime {
       bound: e.path === current,
     }));
     const pages = Math.max(1, Math.ceil(hits.length / LIST_PAGE_SIZE));
-    const projectLabel = cwd ? basename(cwd) || "当前项目" : "全部项目的最新会话";
+    // 跨项目视图没有项目名可写：留空让卡片省掉副标题（不写「全部项目的最新会话」这类同义反复）
+    const projectLabel = cwd ? basename(cwd) || "当前项目" : "";
 
     await this.#sendOrPatch(
       chatId,
@@ -1313,10 +1378,8 @@ export class FeishuRuntime {
       // fork 流程传 autoReplay:false —— 它有自己的「已定位」结果卡。
       if (opts.autoReplay !== false) {
         // 这张回放卡升级为直播卡的起点：外部写入时镜像直接 patch 它
-        const messageId = await this.#replayTo(chatId, { sid: entry.id, path: entry.path, last: true }, replyTo, undefined, {
-          hint: "已切换到这个会话，直接发消息即可继续",
-        });
-        if (messageId) this.#mirror.markCard(chatId, messageId, entry.path);
+        const messageId = await this.#replayTo(chatId, { sid: entry.id, path: entry.path, last: true }, replyTo);
+        if (messageId) this.#markLiveCard(chatId, messageId, entry.path);
       }
     } catch (e) {
       const msg = (e as Error).message;
@@ -1326,16 +1389,10 @@ export class FeishuRuntime {
       const owned = this.#host.ownershipOf(entry.path);
       if (owned) {
         // 占用不再是「冲突」：切换绑定天然带强制接管（会话文件单写者，绑上去 = 换写者，
-        // 那边下次写入前会走同一套指纹 resync）。hint 说清现状与代价即可。
-        return void (await this.#replayTo(
-          chatId,
-          { sid: entry.id, path: entry.path, last: true },
-          replyTo,
-          undefined,
-          {
-            hint: `当前只读展示：该会话正被 ${owned.app ?? "其他运行时"}(pid ${owned.pid ?? "?"}) 使用。点「切换绑定」即接管到飞书这边。`,
-          },
-        ));
+        // 那边下次写入前会走同一套指纹 resync）。
+        // 卡底不再写「当前只读展示：正被 xxx(pid) 使用…」——用户明说那是废话：
+        // 卡上已经有「切换绑定」按钮，谁在占用不影响他要做的事。
+        return void (await this.#replayTo(chatId, { sid: entry.id, path: entry.path, last: true }, replyTo, undefined));
       }
       await this.#channel.send(chatId, { text: `❌ ${msg}` }, replyTo ? { replyTo } : undefined);
     }
@@ -1356,7 +1413,7 @@ export class FeishuRuntime {
     return this.#bindings.get(chatId)?.sessionPath;
   }
 
-  async #replay(msg: NormalizedMessage, opts: { cursor?: string; sid?: string }): Promise<void> {
+  async #replay(msg: NormalizedMessage, opts: { cursor?: string; sid?: string }, patchTo?: string): Promise<void> {
     const path = this.#resolveSid(msg.chatId, opts.sid);
     if (!path || !existsSync(path)) {
       const bound = this.#bindings.get(msg.chatId);
@@ -1366,10 +1423,10 @@ export class FeishuRuntime {
       return void (await this.#channel.send(msg.chatId, { text: why }, { replyTo: msg.messageId }));
     }
     // /replay 也默认看最新一页：老内容用顶部「上一页」往回翻（用户定案：进去就该是最新的）
-    await this.#replayTo(msg.chatId, { ...opts, path, last: true }, msg.messageId);
+    await this.#replayTo(msg.chatId, { ...opts, path, last: true }, msg.messageId, patchTo);
   }
 
-  async #replayTo(chatId: string, opts: { cursor?: string; sid?: string; path?: string; last?: boolean }, replyTo?: string, patchTo?: string, extra?: { hint?: string; extraButtons?: Button[] }): Promise<string | undefined> {
+  async #replayTo(chatId: string, opts: { cursor?: string; sid?: string; path?: string; last?: boolean; live?: boolean }, replyTo?: string, patchTo?: string): Promise<string | undefined> {
     // 列表/回放都用索引：先刷一遍（带缓存+节流），避免刚建的会话查不到标题/项目（实际踩过）
     this.#refreshIndex();
     const path = opts.path ?? this.#resolveSid(chatId, opts.sid);
@@ -1428,38 +1485,46 @@ export class FeishuRuntime {
         ? { text: "返回列表", action: "sessions_page", args: { cwd, page: 0, kw: "" } }
         : { text: "返回项目", action: "project_page", args: { page: 0, kw: "" } },
     );
-    // 翻页走 patch：卡上附带的状态（占用提示/接管按钮）必须跟到新页，否则翻一页就丢（实际踩过）
-    const carried = patchTo ? this.#replayExtras.get(patchTo) : undefined;
-    const effectiveExtra = extra ?? carried;
+    // 翻页走 patch：「切换绑定」这类按钮随每一页重新算（看的是哪个会话、绑定的是哪个）
     // 「切换绑定」：看的是 A 会话、绑定的是 B → 一键切过去。**所有会话都能切**：
     // 目标被别的运行时占用时自动强制接管（force 对空闲会话无副作用），不在按钮层区分占用/空闲；
     // 已在看当前绑定会话 → 不重复给。
     const isBound = path === this.#bindings.get(chatId)?.sessionPath;
     if (!isBound) bottom.push({ text: "切换绑定", action: "open", args: { path, force: "1" } });
-    const note = effectiveExtra?.hint ? `第 ${pageNo} / ${total} 页\n${effectiveExtra.hint}` : `第 ${pageNo} / ${total} 页`;
+    // 卡底只留页码：以前还跟一行「占用/已切换」说明（「已切换到这个会话，直接发消息即可继续」
+    // 「当前只读展示：正被 pi-web(pid) 使用」），用户明说那是废话——能做的事卡上都有按钮。
+    const note = `第 ${pageNo} / ${total} 页`;
+    // 直播状态：那边（终端 / pi-web）还在输出时挂「运行中」标签，静默后的终态渲染自动摘掉。
+    // 用 header 标签而不是卡底小字：状态是「一眼看到的东西」，不是要读的一句话。
+    const tags = opts.live ? [{ text: "运行中", color: "blue" as const }] : undefined;
     // 气泡装不下（组件/字节超预算）→ 平铺 markdown（保留 👤/🤖 标签，身份靠文字）
     const card = overflow
-      ? buildReplayCard({ title, nav, markdown: pageText, buttons: bottom, note })
-      : buildReplayCard({ title, nav, blocks: bubbleBlocks, buttons: bottom, note });
+      ? buildReplayCard({ title, nav, markdown: pageText, buttons: bottom, note, tags })
+      : buildReplayCard({ title, nav, blocks: bubbleBlocks, buttons: bottom, note, tags });
     // 翻页/切视图 patch 原卡；发卡失败不能只写日志（用户看到的就是「点了没反应」）。
     // 返回实际落地的 messageId：实时镜像靠它持续 patch 同一张直播卡。
     try {
-      const messageId = await this.#sendOrPatch(chatId, card, { patchTo, replyTo });
-      // 记录卡上附带的状态：翻页（patch 同一张卡）时要原样带回，否则翻一页就丢
-      if (messageId && effectiveExtra) {
-        this.#replayExtras.set(messageId, effectiveExtra);
-        if (this.#replayExtras.size > 100) {
-          const oldest = this.#replayExtras.keys().next().value;
-          if (oldest !== undefined) this.#replayExtras.delete(oldest);
-        }
-      }
-      return messageId;
+      return await this.#sendOrPatch(chatId, card, { patchTo, replyTo });
     } catch (e) {
       const msg = (e as Error)?.message ?? String(e);
       this.#log(`replay send failed: ${msg}`);
       await this.#channel.send(chatId, { text: `❌ 回放卡片发送失败：${msg}` }, replyTo ? { replyTo } : undefined);
       return undefined;
     }
+  }
+
+  /** 启动时把落盘的直播卡登记装回 SessionMirror（只装「登记的会话 == 当前绑定会话」那些） */
+  #restoreLiveCards(): void {
+    for (const [chatId, binding] of Object.entries(this.#bindings.all())) {
+      const messageId = this.#mirrorCards.get(chatId, binding.sessionPath);
+      if (messageId) this.#mirror.markCard(chatId, messageId, binding.sessionPath);
+    }
+  }
+
+  /** 登记直播卡：内存（SessionMirror）+ 磁盘（重启后仍 patch 同一张卡） */
+  #markLiveCard(chatId: string, messageId: string, path: string): void {
+    this.#mirror.markCard(chatId, messageId, path);
+    this.#mirrorCards.set(chatId, path, messageId);
   }
 
   // ---------------- 外部会话实时镜像（方案 A） ----------------
@@ -1484,10 +1549,11 @@ export class FeishuRuntime {
         } catch {}
         const decision = this.#mirror.reconcile(chatId, binding.sessionPath, { hostedStreaming, fpCheck, stat });
         if (decision.action !== "render") continue;
-        // mtime 很新鲜 = 那边还在输出；不额外提示：卡上只留「第 n / m 页」（用户定案：去掉「只读镜像」那行小字）
-        void this.#replayTo(chatId, { last: true }, undefined, decision.cardMessageId)
+        // live = 那边还在输出（mtime 距今 < 3s）：卡上挂「运行中」标签，静默后的终态渲染自己摘掉。
+        // 不写文字说明（用户定案：不要小字），状态用 header 标签表达。
+        void this.#replayTo(chatId, { last: true, live: decision.live }, undefined, decision.cardMessageId)
           .then((messageId) => {
-            if (messageId) this.#mirror.markCard(chatId, messageId);
+            if (messageId) this.#markLiveCard(chatId, messageId, binding.sessionPath);
           })
           .catch((e) => this.#log(`mirror render failed: ${(e as Error)?.message}`));
       } catch (e) {
@@ -1558,12 +1624,12 @@ export class FeishuRuntime {
     return n;
   }
 
-  async #showModelCard(msg: NormalizedMessage): Promise<void> {
-    await this.#showModelCardTo(msg.chatId, msg.messageId);
+  async #showModelCard(msg: NormalizedMessage, patchTo?: string): Promise<void> {
+    await this.#showModelCardTo(msg.chatId, msg.messageId, patchTo);
   }
 
-  async #showModelCardTo(chatId: string, replyTo?: string): Promise<void> {
-    await this.#channel.send(chatId, { card: await this.#modelCard(chatId) }, replyTo ? { replyTo } : undefined);
+  async #showModelCardTo(chatId: string, replyTo?: string, patchTo?: string): Promise<void> {
+    await this.#sendOrPatch(chatId, await this.#modelCard(chatId), { patchTo, replyTo });
   }
 
   /** 模型卡状态（发卡与选后 patch 共用，保证副标题/initial_option 一致） */
@@ -1633,8 +1699,6 @@ export class FeishuRuntime {
         reason,
         preview,
         resendAction: preview ? "takeover" : undefined,
-        hint: OwnershipRegistry.releaseHint(owned),
-        canTakeover: Boolean(owned),
       }),
     });
   }

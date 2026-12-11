@@ -32,14 +32,14 @@ try {
 }
 
 /**
- * 一级菜单（飞书硬上限 5 项）：name 即点击后发送的文本。
- * /model 不在菜单里（现在菜单给了 /project，两者抢一个位置）：/model 仍可手打，
- * 新建会话卡上也有「切换模型」按钮，不像 /stop 那样有时效性。
+ * 一级菜单（飞书硬上限 5 项）：name 即点击后发送的文本。顺序按用户口径：**project 第 1、new 第 2**。
+ * /model 不在菜单里：/model 仍可手打，新建会话卡上也有「切换模型」按钮，
+ * 不像 /stop 那样有时效性。
  */
 const ITEMS = [
+  { name: "/project", i18n_name: { zh_cn: "/project", en_us: "/project" }, icon: { ud_icon: { token: "folder_outlined", color: "blue" } }, tag: "project" },
   { name: "/new", i18n_name: { zh_cn: "/new", en_us: "/new" }, icon: { ud_icon: { token: "add_outlined", color: "blue" } }, tag: "new" },
   { name: "/sessions", i18n_name: { zh_cn: "/sessions", en_us: "/sessions" }, icon: { ud_icon: { token: "list_outlined", color: "blue" } }, tag: "sessions" },
-  { name: "/project", i18n_name: { zh_cn: "/project", en_us: "/project" }, icon: { ud_icon: { token: "folder_outlined", color: "blue" } }, tag: "project" },
   { name: "/replay", i18n_name: { zh_cn: "/replay", en_us: "/replay" }, icon: { ud_icon: { token: "history_outlined", color: "blue" } }, tag: "replay" },
   { name: "/stop", i18n_name: { zh_cn: "/stop", en_us: "/stop" }, icon: { ud_icon: { token: "stop_outlined", color: "red" } }, tag: "stop" },
 ].map((item) => ({ ...item, behaviors: [{ type: "send_message", is_primary: true }] }));
