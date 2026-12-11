@@ -186,8 +186,6 @@ export interface SearchQuery {
   terms: string[];
   /** 只看这些字段；缺省 = name + firstMessage + cwd */
   fields?: Array<"name" | "firstMessage" | "cwd">;
-  /** 只看置顶 */
-  pinnedOnly?: boolean;
 }
 
 /**
@@ -196,17 +194,12 @@ export interface SearchQuery {
  *   `@name 风险`       → 只在会话名里搜
  *   `@path pi-plugins` → 只在项目路径里搜
  *   `@first 白名单`    → 只在首条消息里搜
- *   `is:pinned 部署`   → 只看置顶会话
  * 解析不了的 `@xxx` 当普通词处理（不静默丢词）。
  */
 export function parseSearchQuery(raw: string): SearchQuery {
   const q: SearchQuery = { terms: [] };
   for (const tok of raw.trim().split(/\s+/).filter(Boolean)) {
     const low = tok.toLowerCase();
-    if (low === "is:pinned" || low === "pinned:true") {
-      q.pinnedOnly = true;
-      continue;
-    }
     const m = /^@(name|first|path):?(.*)$/i.exec(tok);
     if (m) {
       const field = m[1].toLowerCase() === "name" ? "name" : m[1].toLowerCase() === "path" ? "cwd" : "firstMessage";
@@ -234,9 +227,8 @@ function matchEntry(entry: IndexEntry, q: SearchQuery): SearchHit | undefined {
 /** 索引内搜索：多词 AND + 可选字段限定（大小写不敏感） */
 export function searchIndex(entries: IndexEntry[], keyword: string | SearchQuery): SearchHit[] {
   const q = typeof keyword === "string" ? parseSearchQuery(keyword) : keyword;
-  // 只有 `is:pinned` 没有关键词时列出全部（调用方再按 pinned 过滤）；
-  // 连 pinnedOnly 都没有（空串/纯空白）→ 空结果，与旧行为一致（调用方本来就该在无关键词时不调它）。
-  if (q.terms.length === 0) return q.pinnedOnly ? entries.map((entry) => ({ entry, field: "name" as const })) : [];
+  // 空串/纯空白 → 空结果（调用方本来就该在无关键词时不调它）。
+  if (q.terms.length === 0) return [];
   const hits: SearchHit[] = [];
   for (const entry of entries) {
     const hit = matchEntry(entry, q);
@@ -320,12 +312,4 @@ export function groupByTime(entries: IndexEntry[], now = Date.now()): Array<{ bu
   return order.filter((b) => m.has(b)).map((b) => ({ bucket: b, label: TIME_BUCKET_LABEL[b], entries: m.get(b)! }));
 }
 
-/**
- * 置顶会话浮顶（对齐 pi-web 侧栏「置顶」区）：pinnedAt 倒序在最前，其余保持原相对顺序（入参已按 modified 倒序）。
- * pinned 为空时原数组原样返回（零开销路径）。id 不在 pinned 里的条目不受影响。
- */
-export function orderByPinned(entries: IndexEntry[], pinned: Map<string, number>): IndexEntry[] {
-  if (pinned.size === 0) return entries;
-  const tops = entries.filter((e) => pinned.has(e.id)).sort((a, b) => pinned.get(b.id)! - pinned.get(a.id)!);
-  return tops.length ? [...tops, ...entries.filter((e) => !pinned.has(e.id))] : entries;
-}
+

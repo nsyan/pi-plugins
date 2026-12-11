@@ -31,7 +31,7 @@ export interface SessionHostOptions {
   /** runtime 挂钩：转发 SDK 事件（message_update/agent_settled/…） */
   onEvent?: (info: { key: string; event: AgentSessionEvent }) => void;
   onEvicted?: (key: string) => void;
-  /** 内部错误出口（扩展抛错、steer 被拒等）；不接就只能靠未处理异常砸死进程 */
+  /** 内部错误出口（扩展抛错、消息被拒等）；不接就只能靠未处理异常砸死进程 */
   onError?: (msg: string) => void;
   /** 指纹 changed 后等待文件安静的阈值（默认 FINGERPRINT_QUIET_MS） */
   quietMs?: number;
@@ -189,16 +189,6 @@ export class SessionHost {
       streamingBehavior: streaming ? ("followUp" as const) : undefined,
     } as Parameters<AgentSession["prompt"]>[1]);
     return { status: streaming ? "queued" : "started" };
-  }
-
-  steer(key: string, text: string): void {
-    const hosted = this.#pool.get(key);
-    if (!hosted) return;
-    // 1.8.0 的 steer() 返回 Promise 且可能 reject（例如文本是扩展命令），
-    // 直接丢掉会变成 unhandled rejection —— Node 默认就会把 daemon 整个打死。
-    void Promise.resolve(hosted.session.steer(text)).catch((e) =>
-      this.#opts.onError?.(`steer failed: ${(e as Error)?.message}`),
-    );
   }
 
   /**

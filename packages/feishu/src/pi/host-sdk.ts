@@ -61,6 +61,9 @@ export function resolveHostEntry(env: NodeJS.ProcessEnv = process.env): string |
 }
 
 export type HostSdk = typeof import("@earendil-works/pi-coding-agent");
+/** 宿主的 pi-ai 包（session-title 的 normalizeContext/getSupportedThinkingLevels 用） */
+type PiAiModule = typeof import("@earendil-works/pi-ai");
+const PI_AI_PACKAGE_NAME = "@earendil-works/pi-ai";
 
 /**
  * 加载宿主 SDK。优先裸标识符（pi 的扩展 module mapping / 同树安装都能命中），
@@ -98,6 +101,43 @@ export function hostVersion(env: NodeJS.ProcessEnv = process.env): string | unde
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 加载宿主的 pi-ai 包（host-provided，只声明在 devDependencies，绝不自带一份）。
+ * 定位顺序与 loadHostSdk 一致：
+ *   ① 裸标识符（仓库 devDependencies / npm 扁平化安装树里与宿主同层，都能命中）
+ *   ② 宿主包目录的**同层** pi-ai（npm 扁平树与 pnpm virtual store 里，pi-ai 都是
+ *      pi-coding-agent 的邻居）；宿主路径按 realpath 解析，覆盖软链
+ * 找不到时抛出可执行的修复提示。
+ */
+export async function loadPiAi(env: NodeJS.ProcessEnv = process.env): Promise<PiAiModule> {
+  try {
+    return (await import(PI_AI_PACKAGE_NAME)) as PiAiModule;
+  } catch {
+    // 落到宿主同层定位
+  }
+  const hostDir = resolveHostPackageDir(env);
+  if (hostDir) {
+    const bases = new Set<string>([hostDir]);
+    try {
+      bases.add(realpathSync(hostDir));
+    } catch {}
+    for (const base of bases) {
+      // <…>/node_modules/@earendil-works/pi-ai 与 <host>/node_modules/@earendil-works/pi-ai 两种布局
+      const candidates = [join(dirname(base), "pi-ai"), join(base, "node_modules", "pi-ai")];
+      for (const dir of candidates) {
+        const entry = join(dir, "dist", "index.js");
+        if (existsSync(entry)) return (await import(pathToFileURL(entry).href)) as PiAiModule;
+      }
+    }
+  }
+  throw new Error(
+    `找不到宿主 AI 包 ${PI_AI_PACKAGE_NAME}（自动命名功能需要它）。\n` +
+      `修复：\n` +
+      `  · 设置 PI_PACKAGE_DIR 指向 pi 安装目录（例如 \`npm root -g\`/@earendil-works/pi-coding-agent）\n` +
+      `  · 或从 pi 里执行 \`/feishu start\`（向导会把 PI_PACKAGE_DIR 传给 daemon）`,
+  );
 }
 
 // ---------------- 内部 ----------------

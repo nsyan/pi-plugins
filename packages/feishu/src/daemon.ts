@@ -6,6 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, unlinkSync, writeFil
 import { dirname } from "node:path";
 import { FeishuRuntime, defaultPaths, pathsFromConfigDir } from "./runtime.js";
 import { createTransport } from "./feishu/transport.js";
+import { ImageKeyCache } from "./pi/images.js";
 import { loadConfig } from "./core/config.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -93,7 +94,22 @@ async function main(): Promise<void> {
     // FEISHU_DOMAIN=lark 走国际版（larksuite.com）；缺省飞书
     ...(process.env.FEISHU_DOMAIN === "lark" ? { domain: Domain.Lark } : {}),
   });
-  const runtime = new FeishuRuntime({ channel, paths, config: cfg, log });
+  const runtime = new FeishuRuntime({
+    channel,
+    paths,
+    config: cfg,
+    log,
+    // 回放图片：上传到飞书拿 image_key（卡片 markdown 只认本应用上传过的 key）
+    imageUploader: new ImageKeyCache({
+      dir: join(paths.configDir, "images"),
+      log,
+      upload: async (buf, mimeType) => {
+        void mimeType; // 飞书 im.v1.image.create 不接受 mimeType，由文件头自己识别
+        const r = await channel.rawClient.im.v1.image.create({ data: { image_type: "message", image: buf } });
+        return r?.image_key;
+      },
+    }),
+  });
   writeStatus(paths.configDir, { startedAt: new Date().toISOString(), wsReady: false, appId: creds.appId, ownerBound: Boolean(cfg.ownerOpenId) });
 
   const shutdown = async (sig: string) => {

@@ -35,21 +35,27 @@ test("不留任何兜底：旧命令名一律报未知命令", () => {
   assert.deepEqual(parseInbound("/SESSIONS"), { kind: "command", command: { name: "sessions" } });
 });
 
-test("/switch /name /replay 参数", () => {
+test("/switch /rename /replay 参数", () => {
   assert.deepEqual(parseInbound("/switch ssh-发布回归清单"), { kind: "command", command: { name: "switch", target: "ssh-发布回归清单" } });
+  // `#3` 已不再是序号写法：整串当成会话名去匹配（找不到会提示用列表）
   assert.deepEqual(parseInbound("/switch #3"), { kind: "command", command: { name: "switch", target: "#3" } });
-  assert.deepEqual((parseInbound("/name") as any).command, { name: "name" });
-  assert.deepEqual(parseInbound("/name 回归清单"), { kind: "command", command: { name: "name", value: "回归清单" } });
+  // /rename 不带名称 → 自动生成标题；带名称 → 手动改名
+  assert.deepEqual((parseInbound("/rename") as any).command, { name: "rename" });
+  assert.deepEqual(parseInbound("/rename 回归清单"), { kind: "command", command: { name: "rename", value: "回归清单" } });
+  // /name 改名时不留兼容：旧写法直接报未知命令（/help 能看到新写法）
+  assert.equal((parseInbound("/name") as any).command.name, "unknown");
   assert.deepEqual((parseInbound("/replay") as any).command, { name: "replay" });
-  assert.deepEqual(parseInbound("/replay full"), { kind: "command", command: { name: "replay", view: "full" } });
+  // 不再有 view 参数：多写的词被忽略（/replay full 与 /replay 等价）
+  assert.deepEqual(parseInbound("/replay full"), { kind: "command", command: { name: "replay" } });
   assert.deepEqual((parseInbound("/replay THOUGHTS") as any).command, { name: "replay" });
 });
 
-test("无参命令与 /steer /help；未知命令", () => {
+test("无参命令与 /help；未知命令（含已删除的 /steer）", () => {
   for (const c of ["stop", "unbind", "model", "help", "home"]) {
     assert.deepEqual(parseInbound(`/${c}`), { kind: "command", command: { name: c } });
   }
-  assert.deepEqual(parseInbound("/steer 先别动测试"), { kind: "command", command: { name: "steer", text: "先别动测试" } });
+  // /steer（插话）已整个删除：现在按未知命令处理，不能静默当普通文本发出去
+  assert.equal((parseInbound("/steer 先别动测试") as any).command.name, "unknown");
   assert.deepEqual(parseInbound("/foo"), { kind: "command", command: { name: "unknown", raw: "/foo" } });
 });
 

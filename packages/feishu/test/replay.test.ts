@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildReplayDoc, renderItemMarkdown, truncate } from "../src/core/replay";
+import { buildReplayDoc, countMarkdownTables, findImageTokens, flattenTables, renderItemMarkdown, truncate } from "../src/core/replay";
+import { getPage } from "../src/core/paging";
 
 // ---------- fixture：手工合成三形状（分叉 / 压缩 / context_edit） ----------
-
-const HDR = { type: "session", version: 3, id: "s1", timestamp: "2026-12-07T00:00:00.000Z", cwd: "/w/proj" };
 
 function user(id: string, parentId: string | null, text: string) {
   return { type: "message", id, parentId, timestamp: "t", message: { role: "user", content: [{ type: "text", text }] } };
@@ -15,8 +14,9 @@ function assistant(id: string, parentId: string, parts: any[]) {
 function toolResult(id: string, parentId: string, text: string) {
   return { type: "message", id, parentId, timestamp: "t", message: { role: "toolResult", content: [{ type: "text", text }] } };
 }
+const IMG_B64 = "iVBORw0KGgoAAAANSUhEUg==";
 
-test("基本对话：user/assistant/工具行按顺序渲染", () => {
+test("基本对话：提问 / 回答 —— 过程调用与统计行一律不出现", () => {
   const branch = [
     user("u1", null, "读一下 policy.ts"),
     assistant("a1", "u1", [
@@ -26,82 +26,133 @@ test("基本对话：user/assistant/工具行按顺序渲染", () => {
     toolResult("t1", "a1", "export const x = 1;"),
   ];
   const doc = buildReplayDoc({ branchEntries: branch });
-  assert.deepEqual(doc.map((i) => i.kind), ["user", "assistant", "tool", "tool"]);
+  // 只剩提问 + 回答两条：统计行（「N 条消息 · N 次工具调用 · 耗时 X」）已整体移除（用户定案）
+  assert.deepEqual(doc.map((i) => i.kind), ["user", "assistant"]);
   assert.equal(doc[0].text, "读一下 policy.ts");
   assert.equal(doc[1].text, "先看代码。");
-  assert.match(doc[2].text, /🔧 read/);
-  assert.equal(doc[3].resultText, "export const x = 1;");
+  const all = doc.map((i) => renderItemMarkdown(i)).join("\n");
+  // 注：提问里本来就可能有「policy.ts」这类词，只查工具结果正文不泄漏
+  assert.doesNotMatch(all, /export const x/, "工具结果不进回放");
+  assert.doesNotMatch(all, /arguments|toolCall/, "工具参数不进回放");
+  assert.doesNotMatch(all, /条消息|次工具调用|耗时/, "统计行不进回放");
 });
 
-test("chat 视图不展开工具结果；full 视图展开并截断", () => {
-  const long = "x".repeat(2000);
+test("带工具调用的多轮会话：不产生任何统计行，工具参数/结果不泄漏", () => {
+  const calls = ["bash", "bash", "read", "edit"].map((name, i) => ({ type: "toolCall", id: `c${i}`, name, arguments: { cmd: `secret-${i}` } }));
+  const t0 = Date.parse("2026-12-10T01:00:00.000Z");
   const items = buildReplayDoc({
-    branchEntries: [user("u1", null, "q"), assistant("a1", "u1", [{ type: "toolCall", id: "c", name: "bash", arguments: {} }]), toolResult("t1", "a1", long)],
+    branchEntries: [
+      { ...user("u1", null, "q"), timestamp: new Date(t0).toISOString() },
+      { ...assistant("a1", "u1", calls), timestamp: new Date(t0 + 30_000).toISOString() },
+      { ...toolResult("t1", "a1", "x".repeat(2000)), timestamp: new Date(t0 + 40_000).toISOString() },
+      user("u2", "t1", "继续"),
+      assistant("a2", "u2", [{ type: "text", text: "完成" }]),
+    ],
   });
-  const toolItem = items[2];
-  assert.equal(toolItem.kind, "tool");
-  const chatMd = renderItemMarkdown(toolItem, "chat");
-  assert.equal(chatMd.includes("xxxx"), false, "chat 视图不应含结果");
-  const fullMd = renderItemMarkdown(toolItem, "full", 600);
-  assert.match(fullMd, /…（截断）/);
-  assert.ok(fullMd.length < 2000);
+  // 首轮 assistant 只有工具调用没有正文 → 不产生任何 item（统计行已移除，无内容的轮次就是空的）
+  assert.deepEqual(items.map((i) => i.kind), ["user", "user", "assistant"]);
+  const all = items.map((i) => renderItemMarkdown(i)).join("\n");
+  assert.doesNotMatch(all, /secret-|bash|read|命令行|读文件/, "不带逐工具明细");
+  assert.doesNotMatch(all, /条消息|次工具调用|耗时/, "不带每轮统计行");
+  assert.doesNotMatch(all, /x{10,}/, "工具结果不进回放");
 });
 
-test("思考内容一律不渲染（thinking 视图已移除），只留正文", () => {
-  const items = buildReplayDoc({
-    branchEntries: [assistant("a1", "u0", [{ type: "thinking", thinking: "我需要先看调用方" }, { type: "text", text: "结论如下" }])],
-  });
-  assert.equal(items.length, 1);
-  // reasoning 字段还在（会话文件里本就有），但任何视图都不展开
-  assert.equal(items[0].reasoning, "我需要先看调用方");
-  assert.equal(renderItemMarkdown(items[0], "chat").includes("我需要先看调用方"), false);
-  assert.equal(renderItemMarkdown(items[0], "full").includes("我需要先看调用方"), false);
-});
-
-test("装饰条目渲染为横幅：模型/思考/标签/压缩", () => {
+test("只渲染两种信息：思考过程与装饰条目一律不出现", () => {
   const branch = [
-    { type: "model_change", id: "m1", parentId: null, provider: "magpie", modelId: "zcode/GLM-5.4" },
+    { type: "model_change", id: "m1", parentId: null, provider: "magpie", modelId: "trae-cn/deepseek-v4.1-flash-max" },
     { type: "thinking_level_change", id: "th1", parentId: "m1", thinkingLevel: "high" },
     user("u1", "th1", "hi"),
-    { type: "label", id: "l1", parentId: "u1", label: "feishu-fork" },
+    assistant("a1", "u1", [{ type: "thinking", thinking: "我需要先看调用方" }, { type: "text", text: "结论如下" }]),
+    { type: "label", id: "l1", parentId: "a1", label: "feishu-fork" },
     { type: "compaction", id: "cp1", parentId: "l1" },
     { type: "session_info", id: "si1", parentId: "cp1", name: "会话名" },
   ];
   const doc = buildReplayDoc({ branchEntries: branch });
-  const banners = doc.filter((i) => i.kind === "banner").map((i) => i.text);
-  assert.equal(banners.length, 4);
-  assert.match(banners[0], /模型 → magpie\/zcode\/GLM-5\.4/);
-  assert.match(banners[1], /思考强度 → high/);
-  assert.match(banners[2], /feishu-fork/);
-  assert.match(banners[3], /上下文已压缩/);
+  // 只剩 user + assistant 两条；思考强度 / 模型横幅 / 标签 / 压缩全部不渲染
+  assert.deepEqual(doc.map((i) => i.kind), ["user", "assistant"]);
+  const all = doc.map((i) => renderItemMarkdown(i)).join("\n");
+  for (const noise of ["思考强度", "thinkingLevel", "high", "模型 →", "feishu-fork", "上下文已压缩", "我需要先看调用方"]) {
+    assert.equal(all.includes(noise), false, `回放不该出现「${noise}」`);
+  }
 });
 
-test("分支点横幅从树推导（≥2 子节点），不依赖 branch_summary", () => {
-  // u1 有两个孩子：a1（当前分支）与 a2（被放弃的分支）
-  const all = [user("u1", null, "问题"), assistant("a1", "u1", [{ type: "text", text: "分支一" }]), assistant("a2", "u1", [{ type: "text", text: "分支二" }])];
-  const branch = [all[0], all[1]]; // 当前分支只走 a1
-  const doc = buildReplayDoc({ branchEntries: branch, allEntries: all });
-  const banners = doc.filter((i) => i.kind === "banner");
-  assert.equal(banners.length, 1);
-  assert.match(banners[0].text, /分支点 · 此处分出 2 个分支/);
-  // 被放弃的分支不出现
-  assert.equal(doc.some((i) => i.text.includes("分支二")), false);
+test("用户消息里的图片：每张一个 image 项，正文为空也不丢", () => {
+  const doc = buildReplayDoc({
+    branchEntries: [
+      { type: "message", id: "u1", parentId: null, message: { role: "user", content: [{ type: "image", data: IMG_B64, mimeType: "image/png" }] } },
+      { type: "message", id: "u2", parentId: "u1", message: { role: "user", content: [{ type: "text", text: "看这张图" }, { type: "image", data: IMG_B64, mimeType: "image/png" }] } },
+    ],
+  });
+  assert.deepEqual(doc.map((i) => i.kind), ["image", "user", "image"]);
+  assert.ok(doc[0].image?.hash);
+  assert.equal(doc[0].image?.mimeType, "image/png");
+  const md = renderItemMarkdown(doc[0]);
+  // 占位符是纯 token（不能自带 ![]()）：否则替换时会嵌成 ![图片](![图片](img_v3_…))
+  // → 飞书 200570「card contains invalid image keys」，整卡发不出去
+  assert.equal(md, `__pi_img_${doc[0].image!.hash}__`);
+  assert.deepEqual(findImageTokens(md).length, 1);
+  // 模拟 runtime 的替换：结果必须是单个合法的 markdown 图片
+  const replaced = md.split(md).join(`![图片](img_v2_real)`);
+  assert.equal(replaced, "![图片](img_v2_real)");
 });
 
-test("context_edit 隐藏项：hiddenIds 里的条目不渲染，但分支点仍统计", () => {
+test("context_edit 隐藏项：hiddenIds 里的条目不渲染", () => {
   const all = [user("u1", null, "被替换的问题"), assistant("a1", "u1", [{ type: "text", text: "旧回答" }])];
   const doc = buildReplayDoc({ branchEntries: all, allEntries: all, hiddenIds: new Set(["u1"]) });
   assert.equal(doc.some((i) => i.text.includes("被替换的问题")), false);
 });
 
-test("空内容消息不产生空块；图片渲染为占位", () => {
-  const doc = buildReplayDoc({
-    branchEntries: [user("u1", null, ""), user("u2", "u1", ""), { type: "message", id: "u3", parentId: "u2", message: { role: "user", content: [{ type: "image" }] } }],
-  });
-  assert.deepEqual(doc.map((i) => i.text), ["[图片]"]);
+test("空内容消息不产生空块", () => {
+  const doc = buildReplayDoc({ branchEntries: [user("u1", null, ""), user("u2", "u1", "")] });
+  assert.deepEqual(doc, []);
 });
 
 test("truncate 保留前缀并标记", () => {
   assert.equal(truncate("abc", 10), "abc");
   assert.match(truncate("a".repeat(20), 5), /^aaaaa\n…（截断）$/);
+});
+
+// ---------- 表格配额（回归：超 5 个表格 → 飞书 11310 整卡被拒 → 点「回放」没反应） ----------
+
+const TABLE = ["| a | b |", "| --- | --- |", "| 1 | 2 |", "| 3 | 4 |"].join("\n");
+
+test("countMarkdownTables / flattenTables：表格计数与降级", () => {
+  assert.equal(countMarkdownTables(TABLE), 1);
+  assert.equal(countMarkdownTables(`${TABLE}\n\n${TABLE}`), 2);
+  assert.equal(countMarkdownTables("普通文本\n| 不是表格"), 0);
+  const flat = flattenTables(`${TABLE}\n\n${TABLE}`);
+  assert.equal(countMarkdownTables(flat), 0, "降级后不该再剩表格");
+  assert.match(flat, /a · b/);
+  // keep=1 时保留第一张
+  assert.equal(countMarkdownTables(flattenTables(`${TABLE}\n\n${TABLE}`, 1)), 1);
+});
+
+test("分页守表格配额：一页最多 4 张表，超出降级为文本", () => {
+  // 表格只会在回答正文里（工具结果已不渲染）
+  const many = Array.from({ length: 8 }, (_, i) => assistant(`a${i}`, "u1", [{ type: "text", text: `结果 ${i}\n\n${TABLE}` }]));
+  const items = buildReplayDoc({ branchEntries: [user("u1", null, "q"), ...many] });
+  const po = { budgetBytes: 28 * 1024 };
+  let cur: string | undefined;
+  let pages = 0;
+  let sawFlat = false;
+  do {
+    const page = getPage(items, cur, po);
+    const n = countMarkdownTables(page.text);
+    assert.ok(n <= 4, `第 ${pages + 1} 页有 ${n} 个表格，超过飞书上限（会被 11310 拒）`);
+    if (/a · b/.test(page.text)) sawFlat = true;
+    cur = page.nextCursor;
+    pages++;
+  } while (cur && pages < 20);
+  assert.ok(sawFlat, "超配额的表格必须降级成纯文本行，而不是让整卡发不出去");
+});
+
+test("模型报错的那一轮：历史里要看得见错误，而不是显示成「什么都没发生」", () => {
+  const doc = buildReplayDoc({
+    branchEntries: [
+      user("u1", null, "测试"),
+      { type: "message", id: "a1", parentId: "u1", timestamp: "2026-12-10T06:55:27.082Z", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "429: Trae CN: Your requests have exceeded the quota" } },
+    ],
+  });
+  const a = doc.find((i) => i.kind === "assistant")!;
+  assert.match(a.text, /模型没有返回内容.*429/);
 });

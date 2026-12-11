@@ -10,7 +10,6 @@ import {
   groupByProject,
   groupByTime,
   listByCwd,
-  parseSearchQuery,
   parseSessionFile,
   scanSessions,
   searchIndex,
@@ -193,7 +192,7 @@ test("groupByTime：桶按时间序、桶内保持入参顺序、空桶不出现
   assert.deepEqual(g.map((x) => x.entries.map((e) => e.id)), [["a"], ["b"], ["c"]]);
 });
 
-test("parseSearchQuery + searchIndex：多词 AND、字段限定、is:pinned", () => {
+test("parseSearchQuery + searchIndex：多词 AND、字段限定", () => {
   const mk = (over: any) => ({ id: "s", path: "/p", cwd: "/w/proj", messageCount: 1, firstMessage: "", fingerprint: { size: 1, mtimeMs: 1 }, branchCount: 0, compactionCount: 0, ...over });
   const entries = [
     mk({ id: "a", name: "部署回归清单", firstMessage: "无关", cwd: "/w/x" }),
@@ -207,9 +206,6 @@ test("parseSearchQuery + searchIndex：多词 AND、字段限定、is:pinned", (
   assert.deepEqual(searchIndex(entries, "@name 部署").map((h) => h.entry.id), ["a", "c"]);
   assert.deepEqual(searchIndex(entries, "@path pi-plugins").map((h) => h.entry.id), ["d"]);
   assert.deepEqual(searchIndex(entries, "@first 回归").map((h) => h.entry.id), ["b", "c"], "c 的首条消息也含「回归」");
-  // 空查询：没有 is:pinned 时返回空（旧行为）
+  // 空查询 → 返回空
   assert.deepEqual(searchIndex(entries, "   "), []);
-  // is:pinned 单独用 → 列出全部（由调用方按 pinned 过滤）
-  assert.equal(searchIndex(entries, "is:pinned").length, entries.length);
-  assert.equal(parseSearchQuery("is:pinned 部署").pinnedOnly, true);
 });

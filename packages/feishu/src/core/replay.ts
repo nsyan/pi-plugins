@@ -1,124 +1,120 @@
 /**
- * 回放渲染（core 可测核心）：已投影条目 → 回放项（banner/message/tool）。
+ * 回放渲染（core 可测核心）：已投影条目 → 回放项。
  *
  * 输入形状来自 pi 会话 v3 JSONL（实测样本见 docs/research/）：
  * - message: {type:"message", id, parentId, timestamp, message:{role:"user"|"assistant"|"toolResult", content:[parts]}}
- *   parts: {type:"text",text} | {type:"thinking",thinking} | {type:"toolCall",id,name,arguments} | {type:"image"}
+ *   parts: {type:"text",text} | {type:"thinking",thinking} | {type:"toolCall",id,name,arguments} | {type:"image",data,mimeType}
  * - 装饰条目: model_change / thinking_level_change / label / branch_summary / compaction / session_info
+ *
+ * 只渲染两种信息（产品定案，别再加回来）：
+ *   ① 用户提问  ② AI 的回答正文
+ * - 思考过程（thinking part / thinking_level_change 条目）**一律不渲染**：飞书不是调试器，
+ *   思考强度是终端 /thinking 的事，回放里既没有决策价值还占版面。
+ * - 装饰条目（模型切换 / 标签 / 压缩 / 分支摘要）**不渲染**：它们是会话文件里的内部状态，
+ *   不是对话内容。想看这些去终端或 pi-web。
+ * - **过程调用与每轮统计行一律不显示**：曾经试过每轮一行汇总
+ *   （`8 条消息 · 7 次工具调用 · 耗时 40s`，照 pi-web 的 ProcessDetailsGroup），
+ *   也试过逐工具行，用户反馈都不要——统计行「5 条消息 · 9 次工具调用 · 耗时 1m13s」
+ *   对读历史的人零信息量，已整体移除（用户定案：所有对话里都不要这类行）。
+ * - 图片渲染成 `__pi_img_<hash>__` 占位符，由 pi 层上传换成飞书 image_key。
  *
  * context_edit 语义由 pi 层用 SDK buildSessionProjection 处理，需隐藏的条目 id 经 hiddenIds 传入——
  * core 不重实现 projection（防与 SDK 漂移，设计 §7.3）。
- * 分支点横幅从树推导（≥2 子节点的条目），不依赖 branch_summary——飞书侧 {label} 分叉不产生摘要条目（§4.6）。
  */
 
-export type ReplayView = "chat" | "full";
+import { createHash } from "node:crypto";
 
-export interface ReplayItem {
-  kind: "banner" | "user" | "assistant" | "tool";
-  id: string;
-  /** banner 文本 / 消息正文 / 工具行 */
-  text: string;
-  /** assistant 的思考内容：不渲染（thinking 视图已移除），仅保留字段供上层需要时读取 */
-  reasoning?: string;
-  /** tool：full 视图展开（截断 toolResultMaxChars） */
-  resultText?: string;
+export interface ReplayImage {
+  /** 内容 sha1（十六进制）：上传去重与缓存键 */
+  hash: string;
+  /** 如 image/png */
+  mimeType: string;
+  /** base64 原始数据（会话文件里就是这个形态） */
+  data: string;
 }
 
+export interface ReplayItem {
+  kind: "user" | "assistant" | "image";
+  id: string;
+  /** 消息正文 / 图片占位符 */
+  text: string;
+  /** image：待上传的图片数据 */
+  image?: ReplayImage;
+}
+
+/** 图片占位符：`__pi_img_<hash>__`，pi 层上传后替换成 `![图片](img_key)`。
+ *  ⚠ 占位符本身**不能带 markdown 图片语法**：以前写成 `![图片](__pi_img_x__)`，
+ *  而替换时又包了一层 → `![图片](![图片](img_v3_...))`，飞书把整串当成 image_key，
+ *  直接报 200570「card contains invalid image keys」，整张卡发不出去。 */
+export const IMG_TOKEN_PREFIX = "__pi_img_";
+export function imageToken(hash: string): string {
+  return `${IMG_TOKEN_PREFIX}${hash}__`;
+}
+const IMG_TOKEN_RE = /__pi_img_([0-9a-f]{8,64})__/g;
+
+export function findImageTokens(text: string): string[] {
+  const out = new Set<string>();
+  for (const m of text.matchAll(IMG_TOKEN_RE)) out.add(m[1]);
+  return [...out];
+}
+
+/** 装饰条目：会话文件里的内部状态，不是对话内容，一律不渲染 */
 const DECORATION = new Set(["model_change", "thinking_level_change", "label", "branch_summary", "compaction", "session_info"]);
 
 export function buildReplayDoc(input: {
   /** 当前分支 root→leaf 的原始条目（含装饰条目） */
   branchEntries: any[];
-  /** 全量条目（树），用于分支点推导；缺省用 branchEntries */
+  /** 全量条目（树）；保留参数位以兼容调用方，本函数不再从中推导分支横幅 */
   allEntries?: any[];
   /** pi 层 projection 后需要隐藏的条目 id（context_edit replacement:null 等） */
   hiddenIds?: ReadonlySet<string>;
 }): ReplayItem[] {
   const hidden = input.hiddenIds ?? new Set<string>();
-  const children = new Map<string, number>();
-  for (const e of input.allEntries ?? input.branchEntries) {
-    if (typeof e.parentId === "string") children.set(e.parentId, (children.get(e.parentId) ?? 0) + 1);
-  }
-
   const items: ReplayItem[] = [];
-  const forkAfter = (e: any): void => {
-    const n = children.get(e.id) ?? 0;
-    if (n >= 2) items.push({ kind: "banner", id: e.id, text: `⤷ 分支点 · 此处分出 ${n} 个分支，未走分支保留在树里` });
-  };
 
   for (const e of input.branchEntries) {
-    if (DECORATION.has(e.type)) {
-      const text = decorationText(e);
-      if (text) items.push({ kind: "banner", id: e.id, text });
-      continue;
-    }
+    if (DECORATION.has(e.type)) continue;
     if (e.type !== "message") continue; // custom 等类型回放不渲染
+    if (hidden.has(e.id)) continue;
     const msg = e.message ?? {};
     const parts: any[] = Array.isArray(msg.content) ? msg.content : [];
-    if (hidden.has(e.id)) {
-      forkAfter(e);
-      continue;
-    }
     if (msg.role === "user") {
-      const text = partsText(parts);
+      const text = partsText(parts.filter((p: any) => p.type !== "image"));
       if (text) items.push({ kind: "user", id: e.id, text });
-    } else if (msg.role === "assistant") {
-      const text = partsText(parts.filter((p: any) => p.type === "text"));
-      const reasoning =
-        parts
-          .filter((p: any) => p.type === "thinking")
-          .map((p: any) => p.thinking ?? "")
-          .join("\n")
-          .trim() || undefined;
-      if (text || reasoning) items.push({ kind: "assistant", id: e.id, text, reasoning });
-      for (const p of parts) {
-        if (p.type === "toolCall") items.push({ kind: "tool", id: `${e.id}:${p.id ?? ""}`, text: toolLine(p.name, p.arguments) });
+      // 用户附带的图片：每张一个 image 项（正文为空时也不会丢）
+      for (const [i, p] of parts.filter((p: any) => p.type === "image").entries()) {
+        const img = toReplayImage(p);
+        if (img) items.push({ kind: "image", id: `${e.id}:img${i}`, text: "图片", image: img });
       }
-    } else if (msg.role === "toolResult") {
-      const text = partsText(parts);
-      items.push({ kind: "tool", id: e.id, text: "↳ 工具结果", resultText: text });
+    } else if (msg.role === "assistant") {
+      // 只取 text：thinking part 一律丢弃（不渲染、也不留字段）
+      const text = partsText(parts.filter((p: any) => p.type === "text"));
+      if (text) items.push({ kind: "assistant", id: e.id, text });
+      // 模型报错（额度超限/限流/鉴权）：会话文件里有 errorMessage，但 content 是空的。
+      // 不显示它就等于把失败抹成「这一轮什么也没发生」——历史里也该看得见。
+      else if (msg.errorMessage) items.push({ kind: "assistant", id: e.id, text: `⚠️ 模型没有返回内容：${String(msg.errorMessage)}` });
     }
-    forkAfter(e);
+    // toolCall / toolResult：属于「过程调用」，一律不显示（不产生 item）
   }
   return items;
 }
 
-function decorationText(e: any): string | undefined {
-  switch (e.type) {
-    case "model_change": {
-      const m = [e.provider, e.modelId].filter(Boolean).join("/");
-      return `⚙ 模型 → ${m}${e.thinkingLevel ? ` / ${e.thinkingLevel}` : ""}`;
-    }
-    case "thinking_level_change":
-      return `⚙ 思考强度 → ${e.thinkingLevel ?? ""}`; // 会话文件里已有的历史条目照原样显示
-    case "label":
-      return e.label ? `🏷 ${e.label}` : undefined;
-    case "branch_summary":
-      return `⤷ 分支摘要 · ${e.summary ?? ""}`;
-    case "compaction":
-      return "🗜 上下文已压缩";
-    default:
-      return undefined;
-  }
+function toReplayImage(p: any): ReplayImage | undefined {
+  const data = typeof p.data === "string" ? p.data : "";
+  if (!data) return undefined;
+  return { hash: sha1Hex(data), mimeType: typeof p.mimeType === "string" ? p.mimeType : "image/png", data };
+}
+
+function sha1Hex(s: string): string {
+  return createHash("sha1").update(s).digest("hex");
 }
 
 function partsText(parts: any[]): string {
   const out: string[] = [];
   for (const p of parts ?? []) {
     if (p.type === "text" && p.text) out.push(p.text);
-    else if (p.type === "image") out.push("[图片]");
   }
   return out.join("\n").trim();
-}
-
-function toolLine(name: unknown, args: unknown): string {
-  let a: string;
-  try {
-    a = JSON.stringify(args ?? {});
-  } catch {
-    a = String(args);
-  }
-  return `🔧 ${name ?? "tool"} \`${truncate(a, 80).replace(/\n/g, " ")}\``;
 }
 
 export function truncate(s: string, max: number): string {
@@ -127,14 +123,60 @@ export function truncate(s: string, max: number): string {
 }
 
 /** 单个回放项 → markdown（分页器按字节预算打包这些块） */
-export function renderItemMarkdown(item: ReplayItem, view: ReplayView, toolResultMaxChars = 600): string {
-  if (item.kind === "banner") return `> ${item.text}`;
-  if (item.kind === "user") return `**👤 我**\n${item.text}`;
-  if (item.kind === "assistant") return `**🤖 Pi**\n${item.text}`;
-  // tool
-  let s = item.text;
-  if (view === "full" && item.resultText) {
-    s += `\n\`\`\`\n${truncate(item.resultText, toolResultMaxChars)}\n\`\`\``;
+export function renderItemMarkdown(item: ReplayItem): string {
+  if (item.kind === "image") {
+    // 纯占位符（不带 ![]()）：替换时唯一地换成 ![图片](img_key)
+    return imageToken(item.image?.hash ?? "");
   }
-  return s;
+  if (item.kind === "user") return `**👤 我**\n${item.text}`;
+  return `**🤖 Pi**\n${item.text}`;
+}
+
+/**
+ * 数 markdown 表格个数（飞书硬限：单卡 ≤5 个 table，富文本组件 ≤4 个；
+ * 超了整卡被拒 230099/11310「card table number over limit」，用户看到的就是「点了没反应」）。
+ */
+export function countMarkdownTables(text: string): number {
+  const lines = text.split("\n");
+  let n = 0;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    if (!lines[i].trim().startsWith("|")) continue;
+    if (/^\s*\|?[\s:|-]*-[\s:|-]*\|[\s:|-]*$/.test(lines[i + 1]) && lines[i + 1].includes("-")) n++;
+  }
+  return n;
+}
+
+/**
+ * 把超出配额的表格降级成纯文本行（`a · b · c`）。
+ * 只有「单独一条就超过配额」时才会用到：宁可少点排版，也不能让整张卡发不出去。
+ */
+export function flattenTables(text: string, keep = 0): string {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let seen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const isHeader = lines[i].trim().startsWith("|") && i + 1 < lines.length && /^\s*\|?[\s:|-]*-[\s:|-]*\|[\s:|-]*$/.test(lines[i + 1]) && lines[i + 1].includes("-");
+    if (!isHeader) {
+      out.push(lines[i]);
+      continue;
+    }
+    // 整张表：表头 + 分隔行 + 数据行
+    const rows: string[][] = [];
+    const pushRow = (line: string) => rows.push(line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim()));
+    pushRow(lines[i]);
+    let j = i + 2;
+    while (j < lines.length && lines[j].trim().startsWith("|")) {
+      pushRow(lines[j]);
+      j++;
+    }
+    if (seen < keep) {
+      // 保留原样
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    } else {
+      for (const cells of rows) out.push(cells.filter(Boolean).join(" · "));
+    }
+    seen++;
+    i = j - 1;
+  }
+  return out.join("\n");
 }

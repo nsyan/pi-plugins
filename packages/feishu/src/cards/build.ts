@@ -15,14 +15,11 @@
  *   需要图标用 icon:{tag:"standard_icon",token}，token 必须出自官方图标库（见 ICON，逐个核过）。
  * - 单卡预算 ≤30KB / ≤200 组件（core/constants.ts）。
  */
+import { Buffer } from "node:buffer";
 import {
   CARD_MAX_COMPONENTS,
   DIALOG_SELECT_MAX,
   DIALOG_SELECT_PAGE_SIZE,
-  LIST_CARD_CHROME_COMPONENTS,
-  PROJECT_ROW_COMPONENTS,
-  SESSION_ROW_COMPONENTS,
-  listPageSize,
 } from "../core/constants.js";
 
 export type CardTone = "blue" | "wathet" | "turq" | "orange" | "red" | "green" | "grey";
@@ -44,8 +41,10 @@ export interface Button {
   type?: "default" | "primary" | "danger";
   /** standard_icon token（官方图标库，见 ICON）；不填就是纯文字按钮 */
   icon?: string;
-  /** 已失效按钮（终态卡） */
+  /** 已失效按钮（终态卡、或「绑定中」这种不可点状态） */
   disabled?: boolean;
+  /** 尺寸：tiny / small / medium(默认) / large。行内动作按钮用 small（移动端 28px，large 是 48px）：行高由按钮决定，列表要矮 */
+  size?: "tiny" | "small" | "medium" | "large";
 }
 
 /** overflow 选项：只有 text + value，没有 icon 字段 */
@@ -74,17 +73,13 @@ export interface CardInput {
 
 /** 官方图标库 token（https://open.feishu.cn/document/feishu-cards/enumerations-for-icons，逐个核对存在） */
 export const ICON = {
-  new: "add_outlined",
-  list: "list_outlined",
   replay: "history_outlined",
   model: "setting_outlined",
   stop: "stop_outlined",
   name: "edit_outlined",
-  steer: "chat_outlined",
   export: "export_outlined",
   unbind: "link_outlined",
   view: "eye_outlined",
-  bind: "play_outlined",
   more: "more_outlined",
   retry: "refresh_outlined",
   ok: "check_outlined",
@@ -164,6 +159,7 @@ function toButton(b: Button, width: "fill" | "default" = "fill"): object {
     text: { tag: "plain_text", content: b.text },
     type: BTN_TYPE[b.type ?? "default"],
     width,
+    ...(b.size ? { size: b.size } : {}),
     ...(b.icon ? { icon: { tag: "standard_icon", token: b.icon } } : {}),
     ...(b.disabled ? { disabled: true } : {}),
     behaviors: [{ type: "callback", value: { a: b.action, ...(b.args ?? {}), n: cbNonce() } }],
@@ -274,12 +270,19 @@ export interface HomeState {
   streaming?: boolean;
 }
 
-/** 首页的次要动作（overflow）。命名 / 插话 / 停止 / 解绑 —— 都是「对当前会话做的事」。 */
-export const HOME_OVERFLOW: OverflowItem[] = [
-  { text: "命名会话", value: "cmd:name" },
-  { text: "插话", value: "cmd:steer" },
-  { text: "停止生成", value: "cmd:stop" },
-  { text: "解除绑定", value: "cmd:unbind" },
+/**
+ * 首页的次要动作：**两行平铺，不用 overflow「…」**。
+ * 折叠菜单在手机上要「点… → 再点条目」两步才做完一件一步能做的事，列出来的项也不可见
+ * ——用户在首页根本不知道还有这些动作存在。
+ *
+ * 已删除的两项：
+ *  - 「插话」：整个插件不再提供 steer（见 CHANGELOG），会话进行中直接发消息即可
+ *  - 「停止生成」：它是**某一条生成**的动作，处理中卡片上已经有红色「停止生成」按钮；
+ *    放在首页属于把上下文无关的动作挂到无关的卡上
+ */
+export const HOME_SECONDARY: Button[] = [
+  { text: "生成标题", action: "cmd", args: { name: "rename" } },
+  { text: "解除绑定", action: "cmd", args: { name: "unbind" } },
 ];
 
 /**
@@ -288,70 +291,53 @@ export const HOME_OVERFLOW: OverflowItem[] = [
  * 术语与 README「在飞书里怎么用」表逐条对齐。
  */
 export function buildHelpCard(): object {
-  const sections: Array<{ label: string; lines: string[] }> = [
-    {
-      label: "会话",
-      lines: [
-        "`/new [路径]` 新建会话并绑定到这个单聊",
-        "`/sessions` 会话列表（先选项目，再选会话）",
-        "`/sessions 关键词` 跨项目搜会话名 / 首条消息 / 项目路径（直接出命中列表）",
-        "`/sessions all` 跨项目的最近会话",
-        "`/switch 名称` 或 `/switch #序号` 切换到某个会话",
-        "`/name 名称` 给当前会话命名",
-      ],
-    },
-    {
-      label: "生成",
-      lines: [
-        "`/model` 切模型（推理档位请在终端用 /thinking）",
-        "`/stop` 停止当前生成",
-        "`/steer 文本` 插话（本轮中途插入，不排队）",
-        "`/replay [chat|full]` 只读回放当前会话",
-      ],
-    },
-    {
-      label: "其它",
-      lines: [
-        "`/unbind` 解除绑定（不动会话文件）",
-        "`/home` 首页：当前会话状态 + 快捷入口 + 最近项目",
-        "`/help` 这张命令清单",
-      ],
-    },
+  // 一整段平铺，不分「会话 / 生成 / 其它」——命令一共 12 条，分组标题只占版面、
+  // 还要用户先看组名再找命令；平铺后从上往下扫一遍就到底。
+  const lines = [
+    "`/new [路径]` 新建会话并绑定到这个单聊",
+    "`/sessions` 会话列表",
+    "`/sessions 关键词` 跨项目搜会话名 / 首条消息 / 项目路径",
+    "`/sessions all` 全部项目的最新会话",
+    "`/switch 名称` 按名字切到某个会话",
+    "`/rename 名称` 手动改名",
+    "`/model` 切模型",
+    "`/stop` 停止当前生成",
+    "`/replay` 查看当前会话的历史",
+    "`/unbind` 解除绑定",
+    "`/home` 首页：当前会话状态 + 快捷入口 + 最近项目",
+    "`/help` 这张命令清单",
   ];
-  const elements: object[] = [];
-  for (const s of sections) {
-    elements.push(markdown(`**${s.label}**\n${s.lines.join("\n")}`));
-  }
-  elements.push(noteText("直接发文字就是对话；斜杠开头的才当命令。一个命令只有一种写法，没有别名。"));
-  return cardShell({ title: "Pi 命令清单", subtitle: "斜杠命令与快捷词", elements });
+  const elements: object[] = [markdown(lines.join("\n"))];
+  return cardShell({ title: "Pi 命令清单", elements });
 }
 
 export function buildHomeCard(state?: HomeState, projects?: { rows: ProjectRow[]; total: number }): object {
   const bound = state?.bound ?? false;
   const project = state?.project ?? "pi";
-  const status = state?.streaming ? "处理中" : bound ? "已绑定" : "未绑定";
   const current = bound
     ? `**当前会话**：${esc(state?.sessionName ?? "（未命名）")}${state?.model ? ` · **模型**：\`${esc(state.model)}\`` : ""}`
-    : "**当前会话**：未绑定 · `/new` 新建，`/sessions` 选会话";
+    : "**当前会话**：未绑定";
+  // 四个动作一律纯文字、不带图标：带图标的按钮比纯文字按钮高一截（图标行高 > 文字行高），
+  // 第一行有图标、第二行没有，两行按钮就不一样高（用户一眼就看出来了）。
   const buttons: Button[] = [
-    { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary", icon: ICON.new },
-    { text: "会话列表", action: "cmd", args: { name: "sessions" }, icon: ICON.list },
+    { text: "新建会话", action: "cmd", args: { name: "new" }, type: "primary" },
+    // 这个按钮打开的就是「项目列表」那一级，叫「会话列表」名不副实
+    { text: "项目列表", action: "cmd", args: { name: "sessions" } },
   ];
   return cardShell({
     title: "Pi 首页",
-    subtitle: `${project} · ${status}`,
-    tags: bound ? [{ text: state?.streaming ? "处理中" : "在线", color: state?.streaming ? "yellow" : "green" }] : [{ text: "未绑定", color: "neutral" }],
+    subtitle: project,
+    tags: bound ? [{ text: state?.streaming ? "处理中" : "在线", color: state?.streaming ? "yellow" : "green" }] : undefined,
     elements: [
       markdown(current),
       ...buttonGrid(buttons, 2),
-      overflowButton(HOME_OVERFLOW),
+      ...buttonGrid(HOME_SECONDARY, 2),
       ...(projects?.rows.length
         ? [
-            markdown(`**最近项目**（共 ${projects.total} 个）· 点一行进入该项目的会话列表`),
+            markdown(`**最近项目**（共 ${projects.total} 个）`),
             ...projects.rows.map((r) => projectRow(r)),
           ]
         : []),
-      noteText("命名 / 插话点击后直接回复内容即可。完整命令清单发 /help。"),
     ],
   });
 }
@@ -371,7 +357,7 @@ export interface ProjectRow {
   /** p:<cwd>，直接作为回调值 */
   value: string;
   name: string;
-  /** 「12 个会话 · 今天 14:06」这类一行摘要 */
+  /** 「今天 14:06」这类一行摘要（不带「最近」前缀：所在列表本身就是最近项目，每行再写一遍是重复） */
   meta: string;
   /** 当前绑定的会话就在这个项目里 */
   bound: boolean;
@@ -381,37 +367,53 @@ export interface ProjectListCardInput {
   rows: ProjectRow[];
   page: number;
   pages: number;
-  /** 项目总数（含「最近」，不含时传 rows 对应的全量项目数） */
+  /** 项目总数（纯项目数：列表里不再有「全部项目的最新会话」这类虚拟行） */
   totalProjects: number;
-  /** 全部会话数（「最近」那一行的计数） */
-  totalSessions: number;
   keyword?: string;
   bindingName?: string;
 }
 
-/** 项目行：整行点击 = 进入该项目的会话列表；行内「进入」按钮同指一个动作。
+/**
+ * 列表行配色（项目行 / 会话行共用）：
+ *  - 绑定中：浅绿底 + 绿边（green-50 = #E4FAE1）——「这就是当前这条」，一眼能认出来
+ *  - 普通行：淡灰底 + 淡灰边（grey-50 = #f5f6f7）—— 行是次要信息，蓝底太抢眼，
+ *    整页 6 行蓝块看着像 6 个主按钮，反而让「继续」按钮失去重点
+ */
+const ROW_STYLE = {
+  bound: { bg: "green-50", border: "green-200" },
+  normal: { bg: "grey-50", border: "grey-200" },
+} as const;
+
+/** 项目行：**单行紧凑布局**（项目名 + 摘要挤在同一行，右侧一个动作按钮），与会话行同构。
+ *  以前是「标题一行 + 摘要一行」，一行两段文字在手机上很占高，一屏只能看四五个项目。
  *  kw 必须随行带下去：否则 `/sessions 关键词` 点进项目后搜索就丢了（曾经就是这样丢的）。 */
 function projectRow(row: ProjectRow, kw?: string): object {
   const carried: Record<string, string> = kw ? { kw } : {};
+  const style = row.bound ? ROW_STYLE.bound : ROW_STYLE.normal;
   return {
     tag: "interactive_container",
     has_border: true,
-    border_color: row.bound ? "grey" : "blue-100",
-    background_style: row.bound ? "white" : "blue-50",
+    border_color: style.border,
+    background_style: style.bg,
     corner_radius: "8px",
-    padding: "8px 12px 8px 12px",
-    margin: "0px 0px 8px 0px",
+    padding: "4px 12px 4px 12px",
+    margin: "0px 0px 4px 0px",
     behaviors: [{ type: "callback", value: { a: "sessions_project", cwd: row.value, ...carried, n: cbNonce() } }],
     elements: [
       {
         tag: "column_set",
         flex_mode: "none",
+        vertical_align: "center",
         columns: [
-          column([markdown(`**${esc(row.name)}**`), noteText(row.meta)], { width: "weighted", weight: 1 }),
+          // notation(12px)：列表行是次要信息，normal(14px) 在手机上又高又宽，一屏放不下几行
+          column([markdown(`**${esc(row.name)}**${row.meta ? `  <font color='grey'>${esc(row.meta)}</font>` : ""}`, { size: "notation" })], { width: "weighted", weight: 1 }),
           column(
+            // 「绑定中」也画成同样尺寸的按钮（disabled）：只放一行小灰字会让这一行比别人矮一截，
+            // 六行里偏偏「当前这条」看起来最不起眼（实际被指出来过）。
+            // 「进入」不用 primary（亮蓝）也不用图标：列表里每个行都带按钮，蓝一片太抢眼，灰色描边足够。
             row.bound
-              ? [noteText("绑定中")]
-              : [toButton({ text: "进入", action: "sessions_project", args: { cwd: row.value, ...carried }, type: "primary", icon: ICON.list }, "default")],
+              ? [toButton({ text: "绑定中", action: "noop", disabled: true, size: "small" }, "default")]
+              : [toButton({ text: "进入", action: "sessions_project", args: { cwd: row.value, ...carried }, size: "small" }, "default")],
             { width: "auto" },
           ),
         ],
@@ -422,7 +424,7 @@ function projectRow(row: ProjectRow, kw?: string): object {
 
 export function buildProjectListCard(input: ProjectListCardInput): object {
   const elements: object[] = [];
-  if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」：只列出命中的项目，点进去看命中会话`));
+  if (input.keyword) elements.push(noteText(`关键词「${input.keyword}」`));
   elements.push(...input.rows.map((r) => projectRow(r, input.keyword)));
 
   const pageButtons: Button[] = [];
@@ -430,11 +432,10 @@ export function buildProjectListCard(input: ProjectListCardInput): object {
   if (input.page > 0) pageButtons.push({ text: "上一页", action: "sessions_projects", args: { page: input.page - 1, kw } });
   if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_projects", args: { page: input.page + 1, kw } });
   elements.push(...buttonGrid(pageButtons, 2));
-  elements.push(noteText("整行点击 = 进入项目 · 关键词搜索用 /sessions 关键词（跨项目直接出命中）"));
 
   return cardShell({
-    title: "会话列表 · 选择项目",
-    subtitle: `${input.totalProjects} 个项目 · ${input.totalSessions} 个会话`,
+    title: "项目列表",
+    subtitle: `${input.totalProjects} 个项目`,
     tags: input.bindingName ? [{ text: `绑定中：${input.bindingName}`, color: "blue" }] : undefined,
     elements,
   });
@@ -446,16 +447,13 @@ export interface ResumeRow {
   title: string;
   meta: string;
   bound: boolean;
-  /** 时间分桶标签（今天/昨天/本周/…）；同一标签只在首次出现时插一条分段头 */
-  group?: string;
 }
 
 export interface ResumeCardInput {
   /** header 副标题里的项目名 */
   projectLabel: string;
-  /** 该项目的 cwd（p:__all__ 表示「最近」跨项目视图）；翻页与返回按钮原样带回 */
+  /** 该项目的 cwd（p:__all__ 表示跨项目的最新会话视图）；翻页与返回按钮原样带回 */
   projectValue: string;
-  total: number;
   rows: ResumeRow[];
   page: number;
   pages: number;
@@ -466,18 +464,19 @@ export interface ResumeCardInput {
 /**
  * 会话行：**单行紧凑布局**（标题 + 时间挤在同一行，右侧一个动作按钮）。
  * 以前是「标题一行 + 元信息一行」，每行 10 个组件、17 行/页；改成单行后
- * 标题与 meta 合并进一个 markdown 块，组件数降到 8，24 行/页，手机上好扫。
+ * 标题与 meta 合并进一个 markdown 块，组件数降到 8。
  * 条数/分支/压缩数不再进列表（进回放看），列表只回答「哪个会话、什么时候」。
  */
 function resumeRow(row: ResumeRow): object {
+  const style = row.bound ? ROW_STYLE.bound : ROW_STYLE.normal;
   return {
     tag: "interactive_container",
     has_border: true,
-    border_color: row.bound ? "grey" : "blue-100",
-    background_style: row.bound ? "white" : "blue-50",
+    border_color: style.border,
+    background_style: style.bg,
     corner_radius: "8px",
-    padding: "6px 12px 6px 12px",
-    margin: "0px 0px 6px 0px",
+    padding: "4px 12px 4px 12px",
+    margin: "0px 0px 4px 0px",
     // 整行 = 只读回放；行内「继续」按钮优先响应，不会被容器抢走
     behaviors: [{ type: "callback", value: { a: "replay", sid: row.id, path: row.path, n: cbNonce() } }],
     elements: [
@@ -486,12 +485,12 @@ function resumeRow(row: ResumeRow): object {
         flex_mode: "none",
         vertical_align: "center",
         columns: [
-          // 标题 + 时间同一个 markdown：省一个组件，且窄屏会自动折行而不是被截断
-          column([markdown(`**${esc(row.title)}**${row.meta ? `  <font color='grey'>${esc(row.meta)}</font>` : ""}`)], { width: "weighted", weight: 1 }),
+          // 标题 + 时间同一个 markdown：省一个组件，且窄屏会自动折行而不是被截断；notation(12px) 与项目行同构
+          column([markdown(`**${esc(row.title)}**${row.meta ? `  <font color='grey'>${esc(row.meta)}</font>` : ""}`, { size: "notation" })], { width: "weighted", weight: 1 }),
           column(
             row.bound
-              ? [noteText("绑定中")]
-              : [toButton({ text: "继续", action: "open", args: { path: row.path }, type: "primary", icon: ICON.bind }, "default")],
+              ? [toButton({ text: "绑定中", action: "noop", disabled: true, size: "small" }, "default")]
+              : [toButton({ text: "继续", action: "open", args: { path: row.path }, size: "small" }, "default")],
             { width: "auto" },
           ),
         ],
@@ -501,17 +500,9 @@ function resumeRow(row: ResumeRow): object {
 }
 
 export function buildResumeCard(input: ResumeCardInput): object {
-  // 时间分段：长列表（205 个会话）靠「今天/昨天/本周」分段才扫得动，
-  // 比一长串按 mtime 排的平铺列表好定位。分段头只在标签变化时插一次。
-  const elements: object[] = [];
-  let lastGroup: string | undefined;
-  for (const r of input.rows) {
-    if (r.group && r.group !== lastGroup) {
-      elements.push(noteText(`── ${r.group} ──`));
-      lastGroup = r.group;
-    }
-    elements.push(resumeRow(r));
-  }
+  // 不做时间分段：每页只有 LIST_PAGE_SIZE 行，分段头反而占掉行位、把列表切碎。
+  // 时间已经在每行 meta 里（今天 10:34 / 12-09 10:52），顺序就是 mtime 倒序。
+  const elements: object[] = input.rows.map((r) => resumeRow(r));
 
   const pageButtons: Button[] = [];
   const kw = input.keyword ?? "";
@@ -520,11 +511,10 @@ export function buildResumeCard(input: ResumeCardInput): object {
   if (input.page < input.pages - 1) pageButtons.push({ text: "下一页", action: "sessions_page", args: { page: input.page + 1, kw, cwd } });
   pageButtons.push({ text: "返回项目", action: "sessions_projects", args: { page: 0, kw: "" } });
   elements.push(...buttonGrid(pageButtons, 2));
-  elements.push(noteText("整行点击 = 只读回放 · 「继续」= 接着这个会话聊 · 「返回项目」回上一级"));
 
   return cardShell({
     title: "会话列表",
-    subtitle: `${input.projectLabel} · ${input.total} 个`,
+    subtitle: input.projectLabel,
     tags: input.bindingName ? [{ text: `绑定中：${input.bindingName}`, color: "blue" }] : undefined,
     elements,
   });
@@ -562,9 +552,8 @@ function selectOf(items: Array<{ label: string; value: string }>, initialValue: 
 export function buildModelCard(input: ModelCardInput): object {
   const modelItems = input.models.map((m) => ({ label: m, value: `m:${m}` }));
   const currentModelValue = input.currentModel ? `m:${input.currentModel}` : undefined;
-  const elements: object[] = [noteText("模型"), selectOf(modelItems, currentModelValue, "model_pick")];
-  if (!input.bound) elements.push(noteText("当前没有绑定会话：先 /new 新建，或 /sessions 从会话列表选一个。"));
-  elements.push(noteText("选择即生效：写入会话原生条目，回放显示横幅。推理档位请在终端用 /thinking 调。"));
+  const elements: object[] = [selectOf(modelItems, currentModelValue, "model_pick")];
+  if (!input.bound) elements.push(noteText("当前没有绑定会话。"));
   return cardShell({
     title: "模型",
     subtitle: `当前：${input.currentModel ?? "-"}`,
@@ -595,54 +584,51 @@ export function buildQueuedCard(input: { title?: string; subtitle?: string; text
     tone: "orange",
     tags: [{ text: `排队中 · 第 ${input.position} 条`, color: "yellow" }],
     elements: [
-      markdown(`${esc(input.text)} <font color='grey'>— 上一轮结束后自动发送</font>`),
+      markdown(esc(input.text)),
       toButton({ text: "清空排队", action: input.clearAction, type: "default" }),
-      noteText("清空会连同「插话」一起清（pi SDK 的 clearQueue 是全量清空）。"),
     ],
   });
 }
 
-/** 已完成：正文 + 3 个操作 + overflow 收纳次要操作 */
+/** 已完成：正文可选 —— 实时回答已作为原生消息发出时，卡上只剩按钮与一行说明 */
 export function buildCompletedCard(input: {
   title?: string;
   subtitle?: string;
-  markdown: string;
-  toolLines?: string[];
+  markdown?: string;
   sessionId: string;
   truncated?: boolean;
-  overflow?: OverflowItem[];
 }): object {
   const elements: object[] = [];
-  if (input.toolLines?.length) elements.push(markdown(input.toolLines.map((l) => `- ${esc(l)}`).join("\n"), { size: "notation" }));
-  elements.push(markdown(input.markdown));
+  if (input.markdown) elements.push(markdown(input.markdown));
   if (input.truncated) {
-    elements.push(toButton({ text: "内容较长，已截断 · 查看完整回复", action: "replay", args: { view: "full", last: 1, sid: input.sessionId }, type: "primary" }));
+    elements.push(toButton({ text: "内容较长，已截断 · 查看完整回复", action: "replay", args: { last: 1, sid: input.sessionId }, type: "primary" }));
   }
+  // 三个动作**一行放下**：生成标题 / 历史 / 解除。
+  // 以前「命名、解除」塞进 overflow「...」，手机上要先点省略号再点菜单项——两步才做完
+  // 一件本来一步能做的事。三个短词并排在手机宽屏放得下，就别再折叠。
+  // 「命名」现在是自动生成（pi-web 同款）：点了直接读会话内容起标题，不再弹输入框；
+  // 手动改名走 /rename 名称。
   elements.push(
     ...buttonGrid(
       [
-        // 只留「回放」。「继续」只是把字面量「继续」当一条用户消息发出去（等于替用户说话，
-        // 语义上就不对）；「从这里重试」= 分叉，它在回放页里已有入口，不必在每张回答卡上重复。
-        { text: "回放", action: "replay", args: { view: "full", last: 1, sid: input.sessionId } },
+        { text: "生成标题", action: "cmd", args: { name: "rename" } },
+        // 「继续」类按钮不要：把字面量「继续」当用户消息发出去等于替用户说话。
+        { text: "历史", action: "replay", args: { last: 1, sid: input.sessionId } },
+        { text: "解除", action: "cmd", args: { name: "unbind" } },
       ],
-      1,
+      3,
     ),
   );
-  if (input.overflow?.length) elements.push(overflowButton(input.overflow));
+  // 无正文 = 回答已作为原生消息发出，说一句去哪找
+  if (!input.markdown) elements.push(noteText("回答已发在下一条消息里。"));
   return cardShell({
     title: input.title ?? "Pi",
     subtitle: input.subtitle,
     tone: "green",
-    tags: [{ text: "已完成", color: "green" }],
+    tags: input.markdown ? [{ text: "已完成", color: "green" }] : undefined,
     elements,
   });
 }
-
-/** 已完成卡的 overflow（次要操作） */
-export const COMPLETED_OVERFLOW: OverflowItem[] = [
-  { text: "命名会话", value: "cmd:name" },
-  { text: "解除绑定", value: "cmd:unbind" },
-];
 
 // ---------------- ⑤ 确认卡 / 对话框 ----------------
 
@@ -670,7 +656,7 @@ export function buildDialogCard(input: {
       tags: [{ text: second ? "二次确认" : "写操作", color: "red" }],
       elements: [
         ...(input.markdown ? [accentBlock("red", input.markdown)] : []),
-        ...(second ? [markdown("**确认立即执行？** 该操作会修改数据，确认后不可撤销。")] : []),
+        ...(second ? [markdown("**确认立即执行？**")] : []),
         ...buttonGrid(
           second
             ? [
@@ -683,7 +669,7 @@ export function buildDialogCard(input: {
               ],
           2,
         ),
-        noteText(second ? "仅 owner 可操作 · 点「确认执行」立即生效。" : "仅 owner 可操作 · 10 分钟无操作按取消处理 · 点「执行」后需再确认一次。"),
+        noteText(second ? "仅 owner 可操作。" : "仅 owner 可操作 · 10 分钟无操作按取消处理。"),
       ],
     });
   }
@@ -692,9 +678,9 @@ export function buildDialogCard(input: {
       title: `请输入 · ${input.title}`,
       tone: "orange",
       elements: [
-        markdown(input.markdown ?? "直接回复一条文本即作为答案；点「取消」放弃。"),
+        markdown(input.markdown ?? "直接回复一条文本即作为答案。"),
         ...buttonGrid([{ text: "取消", action: "dialog_cancel", args: { id }, icon: ICON.cancel }], 2),
-        noteText("仅 owner 可操作 · 直接回复文本即作答。"),
+        noteText("仅 owner 可操作。"),
       ],
     });
   }
@@ -724,6 +710,97 @@ function truncateLabel(s: string, max: number): string {
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
 }
 
+// ---------------- ⑥ 回放气泡（微信式布局） ----------------
+
+export interface ReplayPiece {
+  kind: "user" | "assistant" | "image";
+  /** renderItemMarkdown 产出的单条 markdown（可能带 __pi_img_*__ 图片占位符） */
+  markdown: string;
+}
+
+/** renderItemMarkdown 的说话人前缀：气泡里改成灰色小字标签（用户要求把图标加回来，不然分不清谁说的） */
+const SPEAKER_LABEL: Record<string, string> = {
+  user: "**👤 我**\n",
+  assistant: "**🤖 Pi**\n",
+};
+
+function withSpeakerLabel(kind: string, piece: string): string {
+  const bold = SPEAKER_LABEL[kind];
+  if (!bold || !piece.startsWith(bold)) return piece;
+  const label = kind === "user" ? "👤 我" : "🤖 Pi";
+  return piece.replace(bold, `<font color='grey'>${label}</font>\n`);
+}
+
+export interface ReplayBubbleBudget {
+  components: number;
+  bytes: number;
+}
+
+/**
+ * 回放页 → 微信式气泡块：**user = 右侧蓝底气泡，Pi / 图片 = 左侧通栏 markdown**。
+ * 飞书卡片没有逐块左右浮动，只能用 column_set 模拟：左侧塞一个空列把内容顶到右边。
+ * 连续同类条目合并成一块（一条长回答常被拆成多个 item，合完组件数少一个量级）。
+ *
+ * 预算守不住（超长页）时返回 overflow=true，调用方退回整页平铺 markdown（保留 👤/🤖 标签）：
+ * 宁可回到旧版式，也不能让整张卡被飞书拒掉（30KB / 200 组件是硬限）。
+ */
+export function buildReplayBlocks(
+  pieces: ReplayPiece[],
+  budget: ReplayBubbleBudget = { components: 170, bytes: 24 * 1024 },
+): { blocks: object[]; overflow: boolean } {
+  const blocks: object[] = [];
+  let bytes = 0;
+  const pushGroup = (kind: string, texts: string[]): void => {
+    const md = texts.join("\n\n");
+    bytes += Buffer.byteLength(md, "utf8") + 300; // 300 ≈ 气泡包裹结构的 JSON 开销
+    if (kind === "user") {
+      blocks.push({
+        tag: "column_set",
+        flex_mode: "none",
+        columns: [
+          column([], { width: "weighted", weight: 1 }),
+          column([markdown(md)], { width: "auto", bg: "blue-50", padding: "8px 12px 8px 12px" }),
+        ],
+      });
+    } else {
+      blocks.push(markdown(md));
+    }
+  };
+  let i = 0;
+  while (i < pieces.length) {
+    const kind = pieces[i].kind;
+    const texts: string[] = [];
+    let j = i;
+    while (j < pieces.length && pieces[j].kind === kind) {
+      texts.push(withSpeakerLabel(kind, pieces[j].markdown));
+      j++;
+    }
+    pushGroup(kind, texts);
+    if (countCardComponents(blocks) > budget.components || bytes > budget.bytes) {
+      return { blocks: [], overflow: true };
+    }
+    i = j;
+  }
+  return { blocks, overflow: false };
+}
+
+// ---------------- 回放卡（顶部导航版） ----------------
+
+/**
+ * 回放卡布局：**导航在正文前，动作在正文后**。
+ * 翻长会话的阅读动线是「读完一屏 → 往上翻老内容」，上一页/下一页放顶部不用滚到底；
+ * 返回列表/接管这类「读完才做」的动作留在底部。页码+提示（只读占用说明等）在最后。
+ */
+export function buildReplayCard(input: { title: string; nav: Button[]; blocks?: object[]; markdown?: string; buttons: Button[]; note?: string }): object {
+  const elements: object[] = [];
+  if (input.nav.length) elements.push(...buttonGrid(input.nav, 2));
+  if (input.markdown) elements.push(markdown(input.markdown));
+  if (input.blocks?.length) elements.push(...input.blocks);
+  elements.push(...buttonGrid(input.buttons, 2));
+  if (input.note) elements.push(noteText(input.note));
+  return cardShell({ title: input.title, elements });
+}
+
 // ---------------- 占用卡 ----------------
 
 /** 会话被占用：只读出口 + （有暂存文本时）「重发这条」 */
@@ -731,7 +808,7 @@ export function buildBusyCard(input: { reason: string; owner?: string; preview?:
   const elements: object[] = [];
   if (input.preview) elements.push(markdown(`「${esc(input.preview)}」 <font color='grey'>— 这条消息还没有发出</font>`));
   else elements.push(markdown(esc(input.reason)));
-  const buttons: Button[] = [{ text: "只读查看", action: "replay", icon: ICON.view }];
+  const buttons: Button[] = [{ text: "只读查看", action: "replay", args: { last: 1 }, icon: ICON.view }];
   // 「接管」= 明确要求把会话从别的运行时抢过来（电脑上跑着、人走了、手机接着聊）
   if (input.resendAction) buttons.push({ text: "接管并发送", action: input.resendAction, type: "primary", icon: ICON.retry });
   elements.push(...buttonGrid(buttons, 2));
@@ -742,7 +819,6 @@ export function buildBusyCard(input: { reason: string; owner?: string; preview?:
     title: "会话在别处使用中",
     subtitle: input.owner,
     tone: "red",
-    tags: [{ text: "占用中", color: "red" }],
     elements,
   });
 }

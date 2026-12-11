@@ -56,24 +56,15 @@ export const DIALOG_SELECT_MAX = 200;
 export const CARD_MAX_COMPONENTS = 200;
 
 /**
- * 列表卡渲染时给「页头 / 翻页按钮 / 提示行 / 时间分段头」留的组件预算。
- * 实测固定开销约 15，时间分段头最多 5 个（今天/昨天/本周/本月/更早），留到 40 安全。
+ * 列表卡渲染时给「页头 / 翻页按钮」留的组件预算。
+ * 实测固定开销约 15，留到 40 安全（两个列表都已改为固定行数，不再用它算页大小）。
  */
 export const LIST_CARD_CHROME_COMPONENTS = 40;
 
-/**
- * 单条会话行实测消耗的组件数（容器 1 + column_set 1 + column 2 + markdown 1 + 按钮 1
- * + 按钮内的 text/behaviors 节点 2）。单行紧凑布局后从 10 降到 8。
- */
-export const SESSION_ROW_COMPONENTS = 8;
-
-/** 项目行是「标题一行 + 摘要一行」的双行结构，比单行会话行多一个文本组件。 */
-export const PROJECT_ROW_COMPONENTS = 10;
-
-/** 按组件预算算列表卡每页能放多少行（至少 1 行）。 */
-export function listPageSize(rowComponents: number): number {
-  return Math.max(1, Math.floor((CARD_MAX_COMPONENTS - LIST_CARD_CHROME_COMPONENTS) / rowComponents));
-}
+/** 列表卡（项目列表 / 会话列表）每页行数：固定 5 行。
+ *  以前按组件预算算出 20 行/页、后来又改成 6 行，现在两处统一 5 行：一屏看完不挤压，
+ *  剩下的靠「下一页」翻（组件预算远未跑满，不再需要动态算）。 */
+export const LIST_PAGE_SIZE = 5;
 
 /** 指纹 resync 前等待文件安静的时长：外部写入方通常秒级连续 append，
  *  静默 ≥ 此值才重新 open，避免 resync 到半截状态。 */
@@ -84,6 +75,30 @@ export const INDEX_DEBOUNCE_MS = 2000;
 
 /** 回放每页字节预算（§7.2.5）。卡片 30KB 上限下的保守值；「第 n 页」仅为位置提示。 */
 export const REPLAY_PAGE_BUDGET_BYTES = 28 * 1024;
+
+/**
+ * 单张卡片可用的 markdown 表格数：飞书硬限 5 个 table/卡（富文本组件内 4 个）。
+ * 超了整卡被拒（230099 / 11310「card table number over limit」）——用户看到的就是「点了没反应」。
+ * 取 4 留余量：页头/副标题也可能带表格。
+ */
+export const REPLAY_PAGE_MAX_TABLES = 4;
+
+/**
+ * 每页条数上限：字节预算（28KB）一页远超一屏，长会话要滚很久；
+ * 限到约一屏（10 条）配合顶部「上一页/下一页」才是自然的阅读动线（用户定案）。
+ */
+export const REPLAY_PAGE_MAX_ITEMS = 10;
+
+// ---- 外部会话实时镜像（方案 A：轮询 stat + 节流 patch） ----
+
+/** 镜像轮询间隔：绑定的会话文件只有个位数，stat 成本可忽略 */
+export const MIRROR_TICK_MS = 1500;
+
+/** mtime 距今小于该值 = 外部还在输出（提示「输出中…」）；静默后补一次「已更新」终态 */
+export const MIRROR_ACTIVE_MS = 3000;
+
+/** 镜像卡 patch 最小间隔：连续变更合并，不撞飞书 QPS */
+export const MIRROR_PATCH_MIN_MS = 1200;
 
 /** pi 会话文件指纹字段（pi-web-session-index.json 同款 fp:{size,mtimeMs}）。 */
 export interface SessionFingerprint {

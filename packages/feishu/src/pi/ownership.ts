@@ -9,9 +9,18 @@
  * 本模块纯文件读写（node:fs + ps /proc），不 import pi 运行时。
  */
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withFileLock } from "../core/file-lock.js";
+
+/**
+ * web 壳（pi-web）的占用登记没有可靠的退出钩子：标签页/会话直接关掉，登记就永远留着
+ * （实测 ownership.json 里堆着几天前的登记，服务进程还活着，「明明没在用」却被拦）。
+ * 用「会话文件多久没被写过」判定真闲：pi 边对话边落盘，活跃会话 mtime 必然新鲜；
+ * 超过 WEB_STALE_MS 没写 = 那边早就不在用了 → 清登记放行
+ * （那边真回来再写，会话文件同一份，走同一套指纹 resync，不丢上下文）。
+ */
+export const WEB_STALE_MS = 30 * 60_000;
 
 export type OwnershipOwner = "daemon" | "tui" | "other";
 
@@ -73,6 +82,15 @@ export function pidAlive(pid: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** 会话文件多久没被写过（ms）；文件不存在 = 早就没人用 */
+function fileQuietMs(sessionPath: string, now: number): number {
+  try {
+    return now - statSync(sessionPath).mtimeMs;
+  } catch {
+    return Number.POSITIVE_INFINITY;
   }
 }
 
@@ -186,6 +204,13 @@ export class OwnershipRegistry {
     const reused = alive && e.pid != null && e.pidStartedAt != null && pidStartedAt(e.pid) !== e.pidStartedAt;
     if (!alive || reused) {
       this.release(sessionPath); // 顺手清理陈旧登记
+      return { ok: true, entry: e };
+    }
+
+    // web 登记只代表「服务进程活着」，不代表会话还开着。文件久未写入 → 陈旧登记，清理后放行。
+    // 终端（tui）登记不适用这个判定：终端进程活着就是人在用。
+    if (e.mode === "web" && fileQuietMs(sessionPath, this.#now()) >= WEB_STALE_MS) {
+      this.release(sessionPath);
       return { ok: true, entry: e };
     }
 

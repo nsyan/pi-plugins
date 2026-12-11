@@ -9,8 +9,6 @@ export interface Binding {
   sessionPath: string;
   cwd: string;
   name?: string;
-  /** 最近一次 /sessions 列表缓存（供 /switch 名称|#序号 解析） */
-  lastList?: string[];
   /** 已有过至少一轮对话（文件必已落盘）；用于启动校验区分「未落盘」与「被删」 */
   hadConversation?: boolean;
   updatedAt: string;

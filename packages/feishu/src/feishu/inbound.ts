@@ -1,6 +1,6 @@
 /**
  * 入站命令路由（纯函数，可测）：文本 → 命令对象。卡片回调在 runtime 直接分发。
- * 命令清单：/new /sessions /switch /name /model /replay /stop /unbind /steer /help /home
+ * 命令清单：/new /sessions /switch /rename /model /replay /stop /unbind /help /home
  *
  * 命名原则：**一个命令 = 一个英文单词 = 一个明确动作**，单词含义必须等于执行后的效果
  * （历史事故：`/resume` 第一步出的是项目列表，词不达意）。
@@ -14,19 +14,18 @@ export type Command =
   | { name: "new"; path?: string }
   | { name: "sessions"; keyword?: string; scope?: "all" }
   | { name: "switch"; target: string }
-  | { name: "name"; value?: string }
+  | { name: "rename"; value?: string }
   | { name: "model" }
-  | { name: "replay"; view?: "chat" | "full" }
+  | { name: "replay" }
   | { name: "stop" }
   | { name: "unbind" }
-  | { name: "steer"; text: string }
   | { name: "help" }
   | { name: "home" }
   | { name: "unknown"; raw: string };
 
 export type Parsed = { kind: "command"; command: Command } | { kind: "text"; text: string };
 
-const CMDS = new Set(["new", "sessions", "switch", "name", "model", "replay", "stop", "unbind", "steer", "help", "home"]);
+const CMDS = new Set(["new", "sessions", "switch", "rename", "model", "replay", "stop", "unbind", "help", "home"]);
 
 export function parseInbound(text: string): Parsed {
   const t = text.trim();
@@ -50,16 +49,13 @@ export function parseInbound(text: string): Parsed {
     }
     case "switch":
       return { kind: "command", command: { name: "switch", target: rest } };
-    case "name":
-      return { kind: "command", command: { name: "name", ...(rest ? { value: rest } : {}) } };
-    case "replay": {
-      const v = rest.toLowerCase();
-      const view = v === "full" || v === "chat" ? (v as "chat" | "full") : undefined;
-      return { kind: "command", command: { name: "replay", ...(view ? { view } : {}) } };
-    }
-    case "steer":
-      return { kind: "command", command: { name: "steer", text: rest } };
+    case "rename":
+      // 不带名称 → 自动生成标题（runtime 分支）；带名称 → 手动改名
+      return { kind: "command", command: { name: "rename", ...(rest ? { value: rest } : {}) } };
+    case "replay":
+      // 不再有 view 参数：对话/完整两种渲染早就不存在了，多一种写法只是多一个坑
+      return { kind: "command", command: { name: "replay" } };
     default:
-      return { kind: "command", command: { name: head as Exclude<Command["name"], "new" | "sessions" | "switch" | "name" | "replay" | "steer" | "unknown"> } };
+      return { kind: "command", command: { name: head as Exclude<Command["name"], "new" | "sessions" | "switch" | "rename" | "replay" | "unknown"> } };
   }
 }
